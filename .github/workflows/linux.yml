@@ -78,7 +78,7 @@ jobs:
 
           common=(
             -s dir -C "$root" -n streamtube -v "$pkgver" -a x86_64
-            --license MIT --url "https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop"
+            --license MIT --url "https://github.com/juanfernandezzz/Stream-Tube-Desktop"
             --maintainer "Stream Tube <noreply@github.com>"
             --description "Stream Tube - a fast native YouTube client with SponsorBlock, DeArrow and Return YouTube Dislike"
             --category video

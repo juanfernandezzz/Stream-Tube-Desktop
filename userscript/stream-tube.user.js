@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Stream Tube: open in app
-// @namespace    https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop
+// @namespace    https://github.com/juanfernandezzz/Stream-Tube-Desktop
 // @version      1.0.0
 // @description  Adds an "Open in Stream Tube" button to YouTube, so videos, Shorts, channels and playlists open in the Stream Tube desktop app (no ads, SponsorBlock, DeArrow, Return YouTube Dislike) and continue from where you were.
 // @author       Stream Tube
@@ -8,11 +8,11 @@
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
 // @match        https://music.youtube.com/*
-// @icon         https://raw.githubusercontent.com/Avaneesh-Inamdar/Stream-Tube-Desktop/main/assets/logo.png
-// @homepageURL  https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop
-// @supportURL   https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/issues
-// @downloadURL  https://raw.githubusercontent.com/Avaneesh-Inamdar/Stream-Tube-Desktop/main/userscript/stream-tube.user.js
-// @updateURL    https://raw.githubusercontent.com/Avaneesh-Inamdar/Stream-Tube-Desktop/main/userscript/stream-tube.user.js
+// @icon         https://raw.githubusercontent.com/juanfernandezzz/Stream-Tube-Desktop/main/assets/logo.png
+// @homepageURL  https://github.com/juanfernandezzz/Stream-Tube-Desktop
+// @supportURL   https://github.com/juanfernandezzz/Stream-Tube-Desktop/issues
+// @downloadURL  https://raw.githubusercontent.com/juanfernandezzz/Stream-Tube-Desktop/main/userscript/stream-tube.user.js
+// @updateURL    https://raw.githubusercontent.com/juanfernandezzz/Stream-Tube-Desktop/main/userscript/stream-tube.user.js
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand

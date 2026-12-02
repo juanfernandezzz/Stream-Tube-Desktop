@@ -557,7 +557,7 @@ impl Render for PlayerView {
                     let now = Instant::now();
                     let dbl = this.last_click.map(|t| now.duration_since(t) < Duration::from_millis(300)).unwrap_or(false);
                     this.last_click = Some(now);
-                    if dbl && store::settings_snapshot().double_click_fullscreen {
+                    if !this.pip && dbl && store::settings_snapshot().double_click_fullscreen {
                         crate::ui::app::toggle_fullscreen(window, cx);
                         // undo the pause toggle from the first click
                         this.player.update(cx, |p, cx| p.toggle_pause(cx));
@@ -990,6 +990,24 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
                 crate::ui::app::go_back_keep_playing(window, cx);
             }
         }));
+    }
+    // Chromium-style Picture in picture (videos and Shorts)
+    {
+        let in_pip = pip || crate::ui::pip::owner(cx).as_ref() == Some(player);
+        let mut pip_item = MenuItem::new("picture-in-picture", translate("Picture in picture"), move |window, cx| {
+            if in_pip {
+                if let Some(h) = crate::ui::pip::handle(cx) {
+                    let _ = h.update(cx, |_, window, cx| crate::ui::pip::close(window, cx));
+                }
+            } else {
+                crate::ui::app::exit_fullscreen(window, cx);
+                crate::ui::pip::open(cx);
+            }
+        });
+        if in_pip {
+            pip_item = pip_item.checked(true);
+        }
+        items.push(pip_item);
     }
     if !id.is_empty() {
         let id1 = id.clone();

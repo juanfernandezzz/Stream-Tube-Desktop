@@ -8,12 +8,9 @@ use anyhow::{Context as _, Result, anyhow};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const REPO: &str = "Avaneesh-Inamdar/Stream-Tube-Desktop";
-/// Where release files may come from. The project is moving to the StreamTubeProject
-/// organization; once it has, GitHub serves the files from there, so versions from
-/// before the move have to accept both places to keep updating.
-const RELEASE_REPOS: [&str; 2] = [REPO, "StreamTubeProject/Stream-Tube-Desktop"];
-pub const RELEASES_PAGE: &str = "https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases";
+const REPO: &str = "juanfernandezzz/Stream-Tube-Desktop";
+const RELEASE_REPOS: [&str; 1] = [REPO];
+pub const RELEASES_PAGE: &str = "https://github.com/juanfernandezzz/Stream-Tube-Desktop/releases";
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -86,12 +83,15 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
 }
 
 fn pick_asset(assets: &[Value]) -> Option<Asset> {
+    let running_appimage = cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some();
     let want = |name: &str| {
         let n = name.to_ascii_lowercase();
         if cfg!(windows) {
             n.ends_with(".exe") && n.contains("setup")
+        } else if running_appimage {
+            n.ends_with(".appimage")
         } else {
-            n.contains("linux") && (n.ends_with(".tar.gz") || n.ends_with(".appimage"))
+            (n.contains("linux") && n.ends_with(".tar.gz")) || n.ends_with(".appimage")
         }
     };
     assets.iter().find_map(|a| {
@@ -178,6 +178,9 @@ pub fn check_now(manual: bool, cx: &mut App) {
                 set_status(Status::Available(rel.clone()), cx);
                 if manual || !skipped {
                     show_dialog(cx);
+                    if can_auto_install(&rel) {
+                        install(cx);
+                    }
                 }
             }
             Ok(None) => {
@@ -221,15 +224,28 @@ pub fn skip(cx: &mut App) {
     }
 }
 
+pub fn can_auto_install(rel: &Release) -> bool {
+    if cfg!(windows) {
+        rel.asset.is_some()
+    } else if cfg!(target_os = "linux") {
+        std::env::var_os("APPIMAGE").is_some()
+            && rel.asset.as_ref().is_some_and(|a| a.name.to_ascii_lowercase().ends_with(".appimage"))
+    } else {
+        false
+    }
+}
+
 /// Downloads the new version and starts installing it. On Windows the installer
-/// runs silently, replaces the app and opens it again.
+/// runs silently, replaces the app and opens it again; on Linux AppImage it
+/// replaces the running AppImage and restarts.
 pub fn install(cx: &mut App) {
     let rel = match &cx.default_global::<Updates>().status {
         Status::Available(r) => r.clone(),
         _ => return,
     };
-    let Some(Asset { name, url, size, sha256 }) = rel.asset.clone().filter(|_| cfg!(windows)) else {
-        // no installer for this platform: the release page has the downloads
+    let can_install = can_auto_install(&rel);
+    let Some(Asset { name, url, size, sha256 }) = rel.asset.clone().filter(|_| can_install) else {
+        // no auto-installer for this platform: the release page has the downloads
         let _ = open::that(&rel.page);
         return;
     };
@@ -309,6 +325,35 @@ fn portable_dir(executable: &std::path::Path) -> Option<&std::path::Path> {
 }
 
 fn run_installer(path: &std::path::Path, rel: Release, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if let Some(target) = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from) {
+        use std::os::unix::fs::PermissionsExt;
+        let res = (|| -> Result<()> {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+            if std::fs::rename(path, &target).is_err() {
+                let tmp = target.with_extension("tmp");
+                std::fs::copy(path, &tmp)?;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+                std::fs::rename(&tmp, &target)?;
+                let _ = std::fs::remove_file(path);
+            }
+            std::process::Command::new(&target).spawn()?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                store::kv_set("update_skip", "");
+                crate::flush_watch_history(cx);
+                cx.quit();
+            }
+            Err(e) => {
+                set_status(Status::Available(rel), cx);
+                toast(cx, tf!("Could not start the installer: {0}", e));
+            }
+        }
+        return;
+    }
+
     let executable = std::env::current_exe().ok();
     let mut command = installer_command(path, executable.as_deref());
     match command.spawn() {
@@ -367,9 +412,28 @@ mod tests {
         // another repository, or a name that is a path
         assert!(pick_asset(&[asset(&good, &format!("https://github.com/someone/else/releases/download/v1.0.0/{good}"))]).is_none());
         assert!(pick_asset(&[asset(&format!("..\\{good}"), &format!("https://github.com/{}/releases/download/v1.0.0/x", super::REPO))]).is_none());
-        // the organization the project is moving to, but not names that only start the same
-        assert!(pick_asset(&[asset(&good, &format!("https://github.com/StreamTubeProject/Stream-Tube-Desktop/releases/download/v1.0.0/{good}"))]).is_some());
-        assert!(pick_asset(&[asset(&good, &format!("https://github.com/StreamTubeProject/Stream-Tube-Desktop-fork/releases/download/v1.0.0/{good}"))]).is_none());
-        assert!(pick_asset(&[asset(&good, &format!("https://github.com/StreamTubeProjectX/Stream-Tube-Desktop/releases/download/v1.0.0/{good}"))]).is_none());
+        // upstream or a repo that only shares a prefix is rejected
+        assert!(pick_asset(&[asset(&good, &format!("https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases/download/v1.0.0/{good}"))]).is_none());
+        assert!(pick_asset(&[asset(&good, &format!("https://github.com/{}-fork/releases/download/v1.0.0/{good}", super::REPO))]).is_none());
+    }
+
+    #[test]
+    fn auto_install_depends_on_platform_asset() {
+        let with_asset = super::Release {
+            tag: "v1.0.4".into(),
+            name: "Stream Tube 1.0.4".into(),
+            notes: String::new(),
+            page: String::new(),
+            prerelease: false,
+            asset: Some(super::Asset {
+                name: "StreamTube-1.0.4-setup.exe".into(),
+                url: "https://example.invalid/setup.exe".into(),
+                size: 10,
+                sha256: Some("ab".repeat(32)),
+            }),
+        };
+        let without_asset = super::Release { asset: None, ..with_asset.clone() };
+        assert_eq!(super::can_auto_install(&with_asset), cfg!(windows));
+        assert!(!super::can_auto_install(&without_asset));
     }
 }

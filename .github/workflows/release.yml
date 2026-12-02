@@ -98,7 +98,7 @@ jobs:
             # a draft written by hand keeps its notes and gets the files
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --draft --verify-tag "${pre[@]}" \
+            gh release create "$TAG" dist/* --verify-tag "${pre[@]}" \
               --title "Stream Tube $VERSION" --generate-notes
           fi
 

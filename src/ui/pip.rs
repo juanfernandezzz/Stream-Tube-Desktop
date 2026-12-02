@@ -39,7 +39,24 @@ pub fn open(cx: &mut App) {
             let _ = h.update(cx, |_, window, cx| close(window, cx));
         }
     }
-    let size = size(px(480.), px(270.));
+    let (vw, vh, is_short) = {
+        let pl = active.read(cx);
+        (pl.video_size.0, pl.video_size.1, pl.video.as_ref().is_some_and(|v| v.is_short))
+    };
+    let ratio = if vw > 0.0 && vh > 0.0 {
+        (vw as f32 / vh as f32).clamp(0.4, 2.5)
+    } else if is_short {
+        9.0 / 16.0
+    } else {
+        16.0 / 9.0
+    };
+    let (size, min_size) = if ratio >= 1.0 {
+        let w = (270.0 * ratio).clamp(320.0, 560.0);
+        (size(px(w), px(w / ratio)), gpui_kit::size(px(256.), px(144.)))
+    } else {
+        let h = (270.0 / ratio).clamp(360.0, 540.0);
+        (size(px(h * ratio), px(h)), gpui_kit::size(px(144.), px(256.)))
+    };
     let origin = cx
         .primary_display()
         .map(|d| {
@@ -56,7 +73,7 @@ pub fn open(cx: &mut App) {
         kind: WindowKind::PopUp,
         is_resizable: true,
         is_minimizable: false,
-        window_min_size: Some(gpui_kit::size(px(256.), px(144.))),
+        window_min_size: Some(min_size),
         // never the active window on macOS (see focus), which GPUI otherwise limits to ~30 fps
         inactive_frame_interval: None,
         ..Default::default()
@@ -86,6 +103,13 @@ pub fn open(cx: &mut App) {
 }
 
 pub fn close(window: &mut Window, cx: &mut App) {
+    if cx
+        .try_global::<super::app::OpenMenuWindow>()
+        .and_then(|w| w.0)
+        .is_some_and(|id| id == window.window_handle().window_id())
+    {
+        cx.set_global(super::app::OpenMenu(None));
+    }
     clear(cx);
     window.remove_window();
     cx.refresh_windows();
@@ -164,8 +188,10 @@ pub(super) fn main_surface(view: &Entity<PlayerView>, cx: &App) -> super::slot::
 fn placeholder() -> impl IntoElement {
     div()
         .size_full()
+        .px_4()
         .bg(black())
         .text_color(white())
+        .text_center()
         .flex()
         .flex_col()
         .items_center()
@@ -201,6 +227,11 @@ impl PipView {
         }
         let k = super::app::shortcut_key(&ev.keystroke.key);
         if k == "escape" {
+            if cx.try_global::<super::app::OpenMenu>().is_some_and(|m| m.0.is_some()) {
+                cx.set_global(super::app::OpenMenu(None));
+                cx.refresh_windows();
+                return;
+            }
             close(window, cx);
             return;
         }
@@ -247,7 +278,16 @@ impl PipView {
 }
 
 impl Render for PipView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let menu = cx
+            .try_global::<super::app::OpenMenuWindow>()
+            .and_then(|w| w.0)
+            .filter(|id| *id == window.window_handle().window_id())
+            .and_then(|_| cx.try_global::<super::app::OpenMenu>().and_then(|m| m.0.clone()))
+            .and_then(|(pos, content)| match content {
+                super::app::MenuContent::Player(items) => Some(super::app::player_menu(pos, items, window)),
+                _ => None,
+            });
         div()
             .id("pip")
             .group("pip")
@@ -299,5 +339,6 @@ impl Render for PipView {
                             }),
                     ),
             )
+            .children(menu)
     }
 }

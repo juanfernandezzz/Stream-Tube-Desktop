@@ -367,13 +367,19 @@ pub enum MenuContent {
 pub struct OpenMenu(pub Option<(Point<Pixels>, MenuContent)>);
 impl Global for OpenMenu {}
 
-pub fn open_menu(pos: Point<Pixels>, items: Vec<MenuItem>, _window: &mut Window, cx: &mut App) {
+#[derive(Default)]
+pub struct OpenMenuWindow(pub Option<WindowId>);
+impl Global for OpenMenuWindow {}
+
+pub fn open_menu(pos: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, cx: &mut App) {
+    cx.set_global(OpenMenuWindow(Some(window.window_handle().window_id())));
     cx.set_global(OpenMenu(Some((pos, MenuContent::Items(items)))));
     cx.refresh_windows();
 }
 
 /// Opens the video's right-click menu, styled like youtube.com's player menu.
-pub fn open_player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, _window: &mut Window, cx: &mut App) {
+pub fn open_player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, cx: &mut App) {
+    cx.set_global(OpenMenuWindow(Some(window.window_handle().window_id())));
     cx.set_global(OpenMenu(Some((pos, MenuContent::Player(items)))));
     cx.refresh_windows();
 }
@@ -760,7 +766,11 @@ impl Render for Shell {
         });
         // the same conditions as `AppView::render_mini_player` (fullscreen is a watch page)
         // in music mode the bar along the bottom takes the mini player's place
-        let mini = (!has_slot && !music.on && AppView::mini_video(player(cx).read(cx)).is_some()).then(|| {
+        let mini = (!has_slot
+            && !music.on
+            && crate::ui::pip::owner(cx).as_ref() != Some(&player(cx))
+            && AppView::mini_video(player(cx).read(cx)).is_some())
+        .then(|| {
             let slot = cx.global::<crate::ui::slot::MiniSlot>().0.clone();
             crate::ui::slot::SlotFollower::with_slot(slot, a.mini_view.clone())
         });
@@ -863,6 +873,7 @@ impl AppView {
         cx.set_global(AppHandle(cx.entity().downgrade()));
         cx.set_global(UiState { sidebar_open: true, ..Default::default() });
         cx.set_global(OpenMenu::default());
+        cx.set_global(OpenMenuWindow::default());
         crate::downloads::load_history(cx);
         cx.set_global(crate::ui::cards::Watched(store::progress_map()));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search or paste a YouTube link")));
@@ -3286,11 +3297,18 @@ impl AppView {
         cx.notify();
     }
 
-    fn render_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_menu(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = pal(cx);
+        if cx
+            .try_global::<OpenMenuWindow>()
+            .and_then(|w| w.0)
+            .is_some_and(|id| id != window.window_handle().window_id())
+        {
+            return None;
+        }
         let (pos, content) = cx.global::<OpenMenu>().0.clone()?;
         if let MenuContent::Player(items) = content {
-            return Some(player_menu(pos, items));
+            return Some(player_menu(pos, items, window));
         }
         let body = match content {
             MenuContent::View(view) => view.into_any_element(),
@@ -3363,7 +3381,7 @@ impl AppView {
             let cut: String = notes.chars().take(1400).collect();
             notes = cut.rsplit_once('\n').map(|(a, _)| a.to_string()).unwrap_or(cut) + "\n\n…";
         }
-        let has_installer = cfg!(windows) && rel.asset.is_some();
+        let has_installer = crate::updater::can_auto_install(&rel);
         let size = rel.asset.as_ref().map(|a| a.size).filter(|s| *s > 0).map(|s| format!("{:.0} MB", s as f64 / 1_048_576.0));
         let version = rel.name.trim_start_matches("Stream Tube").trim().trim_start_matches('v').to_string();
         let accent = crate::ui::app_icon::icon_accent(store::settings_snapshot().accent);
@@ -3984,7 +4002,7 @@ impl Render for AppView {
             root = root.children(self.render_drawer(cx).map(deferred));
         }
         root = root.children(self.render_dl_panel(cx));
-        root = root.children(self.render_menu(cx)).children(self.render_dialog(cx)).child(deferred(self.render_toasts(cx)).with_priority(5));
+        root = root.children(self.render_menu(window, cx)).children(self.render_dialog(cx)).child(deferred(self.render_toasts(cx)).with_priority(5));
         root
     }
 }
@@ -4282,8 +4300,9 @@ fn load_mini_geom() -> (f32, f32, f32) {
 
 /// youtube.com's player menu: dark and translucent, rounded, 40 px rows with a
 /// 24 px icon, and a switch-like checkbox at the end of on/off rows.
-fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>) -> AnyElement {
+pub(super) fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, window: &Window) -> AnyElement {
     let text = hsla(0., 0., 0.933, 1.);
+    let max_h = (window.viewport_size().height - px(16.)).max(px(120.));
     let rows = items.into_iter().enumerate().map(move |(i, it)| {
         let act = it.action.clone();
         div()
@@ -4316,6 +4335,8 @@ fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>) -> AnyElement {
                 .id("ctx-menu")
                 .occlude()
                 .w(px(270.))
+                .max_h(max_h)
+                .overflow_y_scroll()
                 .py_2()
                 .rounded(px(12.))
                 // youtube.com blurs what's behind its 60% black; without a blur, a darker fill keeps it readable
