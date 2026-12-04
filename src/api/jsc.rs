@@ -320,7 +320,14 @@ pub fn solve(player: &Player, n: &[String], sig: &[String]) -> Result<Solved> {
         return Err(anyhow!("solver: {}", v.get("error").and_then(Value::as_str).unwrap_or("unknown error")));
     }
     let responses = v.get("responses").and_then(Value::as_array).ok_or_else(|| anyhow!("solver: no responses"))?;
+    const MAX_SOLVED: usize = 512;
     let mut cache = solved_cache().lock();
+    if cache.len() >= MAX_SOLVED {
+        cache.retain(|(pid, _, _), _| pid == &player.id);
+        if cache.len() >= MAX_SOLVED {
+            cache.clear();
+        }
+    }
     for (req, resp) in requests.iter().zip(responses) {
         let is_sig = req["type"] == "sig";
         if resp.get("type").and_then(Value::as_str) == Some("error") {

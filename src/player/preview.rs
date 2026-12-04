@@ -21,7 +21,7 @@ pub struct Preview {
     /// video being previewed (or about to be)
     pub id: Option<String>,
     pub frame: Option<Arc<RenderImage>>,
-    old: Vec<Arc<RenderImage>>,
+    old: Option<Arc<RenderImage>>,
     serial: u64,
     /// playback position and length of the preview, in seconds
     pub pos: f64,
@@ -48,7 +48,7 @@ pub struct PreviewSlot(pub Rc<Cell<Option<Bounds<Pixels>>>>);
 impl Global for PreviewSlot {}
 
 pub fn init(cx: &mut App) {
-    let e = cx.new(|_| Preview { mpv: None, id: None, frame: None, old: Vec::new(), serial: 0, pos: 0.0, dur: 0.0, ready: false });
+    let e = cx.new(|_| Preview { mpv: None, id: None, frame: None, old: None, serial: 0, pos: 0.0, dur: 0.0, ready: false });
     cx.set_global(PreviewHandle(e));
     cx.set_global(PreviewSlot::default());
 }
@@ -174,9 +174,9 @@ impl Preview {
         self.ready = false;
         let had = self.frame.is_some();
         if let Some(f) = self.frame.take() {
-            self.old.push(f);
+            cx.drop_image(f, None);
         }
-        for o in self.old.drain(..) {
+        if let Some(o) = self.old.take() {
             cx.drop_image(o, None);
         }
         if had {
@@ -291,11 +291,9 @@ impl Preview {
         let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
         let first = self.frame.is_none();
         if let Some(old) = self.frame.replace(img) {
-            self.old.push(old);
-        }
-        while self.old.len() > 1 {
-            let o = self.old.remove(0);
-            cx.drop_image(o, None);
+            if let Some(prev) = self.old.replace(old) {
+                cx.drop_image(prev, None);
+            }
         }
         if first {
             cx.emit(PreviewEvent::Changed);

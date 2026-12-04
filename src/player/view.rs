@@ -101,6 +101,7 @@ pub struct PlayerView {
     /// shown in the picture-in-picture window
     pub pip: bool,
     show_until: Instant,
+    hide_task: Option<Task<()>>,
     hovering: bool,
     menu: Option<Menu>,
     /// the whole player, measured each frame (captions sit above the controls)
@@ -143,6 +144,7 @@ impl PlayerView {
             mini,
             pip: false,
             show_until: Instant::now() + Duration::from_secs(3),
+            hide_task: None,
             hovering: false,
             menu: None,
             root_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -171,7 +173,7 @@ impl PlayerView {
         self.show_until = Instant::now() + hide;
         cx.notify();
         let until = self.show_until;
-        cx.spawn(async move |this, cx| {
+        self.hide_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(hide + Duration::from_millis(100)).await;
             let _ = this.update(cx, |v, cx| {
                 if v.show_until == until {
@@ -184,8 +186,7 @@ impl PlayerView {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn frac_in(b: Bounds<Pixels>, x: Pixels) -> f32 {
@@ -292,7 +293,7 @@ impl Render for PlayerView {
         let aspect = if full_height { aspect.without_zoom() } else { aspect };
         let auto_trim = pl.auto_crop.trim;
         let short_cover = video.as_ref().filter(|_| ui.shorts && !mini && !self.pip && !audio_only && (pl.loading || frame.is_none()) && error.is_none());
-        let picture = frame.clone().filter(|_| !audio_only && short_cover.is_none());
+        let picture = frame.filter(|_| !audio_only && short_cover.is_none());
 
         // ── video surface ──
         // A card's overflow_hidden clips to a rectangle in GPUI, so the player rounds its
@@ -430,13 +431,17 @@ impl Render for PlayerView {
                     this.finish_pointer_press(cx);
                     this.pip_press = None;
                 }
-                // PiP: dragging the picture moves the window
+                // PiP / mini player: dragging the picture moves the window or mini player
                 if let Some(origin) = this.pip_press.filter(|_| this.drag_seek.is_none() && !this.drag_vol) {
                     if (ev.position - origin).magnitude() >= 5. {
                         this.pip_press = None;
                         this.pip_moved = true;
-                        this.pip_move_echo = true;
-                        crate::ui::pip::begin_window_move(window);
+                        if this.pip {
+                            this.pip_move_echo = true;
+                            crate::ui::pip::begin_window_move(window);
+                        } else if this.mini {
+                            crate::ui::app::start_mini_move(origin, ev.position, window, cx);
+                        }
                         return;
                     }
                 }
@@ -497,15 +502,12 @@ impl Render for PlayerView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                        if this.pip {
-                            if std::mem::take(&mut this.pip_move_echo) {
+                        if this.pip || this.mini {
+                            if this.pip && std::mem::take(&mut this.pip_move_echo) {
                                 return;
                             }
                             this.pip_moved = false;
                             this.pip_press = Some(ev.position);
-                            return;
-                        }
-                        if this.mini {
                             return;
                         }
                         let at = Instant::now();

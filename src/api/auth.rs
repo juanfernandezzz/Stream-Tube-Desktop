@@ -392,17 +392,26 @@ fn fill_avatars(page: &mut Page) {
             handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
         });
         if !found.is_empty() {
+            const MAX_AVATARS: usize = 2000;
             let mut c = cache.lock();
             // kept across launches, so bounded
-            if c.len() > 5000 {
+            if c.len() + found.len() > MAX_AVATARS {
                 c.retain(|k, v| k.starts_with("id:") && !v.is_empty());
-                if c.len() > 5000 {
+                if c.len() + found.len() > MAX_AVATARS {
                     c.clear();
                 }
             }
-            c.extend(found);
-            if let Ok(s) = serde_json::to_string(&*c) {
-                crate::store::kv_set("channel_avatar_cache", &s);
+            let mut changed = false;
+            for (k, v) in found {
+                if c.get(&k) != Some(&v) {
+                    c.insert(k, v);
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Ok(s) = serde_json::to_string(&*c) {
+                    crate::store::kv_set("channel_avatar_cache", &s);
+                }
             }
         }
     }

@@ -188,20 +188,54 @@ pub fn ryd_votes(video_id: &str) -> Result<Votes> {
 pub fn channel_rss(channel_id: &str) -> Result<(String, Vec<VideoItem>)> {
     let xml = http::get_text(&format!("https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"))?;
     let tag = |s: &str, t: &str| -> Option<String> {
-        let start = s.find(&format!("<{t}"))?;
-        let after = &s[start..];
+        let mut rest = s;
+        let after = loop {
+            let i = rest.find('<')?;
+            let cand = &rest[i + 1..];
+            if let Some(after_tag) = cand.strip_prefix(t) {
+                if after_tag.starts_with('>') || after_tag.starts_with(char::is_whitespace) {
+                    break after_tag;
+                }
+            }
+            rest = cand;
+        };
         let open_end = after.find('>')? + 1;
-        let close = after.find(&format!("</{t}>"))?;
-        Some(unescape(&after[open_end..close]))
+        let body = &after[open_end..];
+        let mut close_rest = body;
+        let close_offset = loop {
+            let pos = close_rest.find("</")?;
+            let cand = &close_rest[pos + 2..];
+            if cand.strip_prefix(t).is_some_and(|r| r.starts_with('>')) {
+                break body.len() - close_rest.len() + pos;
+            }
+            close_rest = cand;
+        };
+        Some(unescape(&body[..close_offset]))
     };
     let attr = |s: &str, t: &str, a: &str| -> Option<String> {
-        let start = s.find(&format!("<{t} "))?;
-        let after = &s[start..];
+        let mut rest = s;
+        let after = loop {
+            let i = rest.find('<')?;
+            let cand = &rest[i + 1..];
+            if let Some(after_tag) = cand.strip_prefix(t) {
+                if after_tag.starts_with(char::is_whitespace) {
+                    break after_tag;
+                }
+            }
+            rest = cand;
+        };
         let end = after.find('>')?;
-        let el = &after[..end];
-        let p = el.find(&format!("{a}=\""))? + a.len() + 2;
-        let q = el[p..].find('"')?;
-        Some(unescape(&el[p..p + q]))
+        let mut el = &after[..end];
+        let p = loop {
+            let i = el.find(a)?;
+            let after_a = &el[i + a.len()..];
+            if let Some(val) = after_a.strip_prefix("=\"") {
+                break val;
+            }
+            el = &el[i + a.len()..];
+        };
+        let q = p.find('"')?;
+        Some(unescape(&p[..q]))
     };
     let channel_name = xml
         .split("<entry>")
@@ -231,12 +265,34 @@ pub fn channel_rss(channel_id: &str) -> Result<(String, Vec<VideoItem>)> {
 }
 
 fn unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i..];
+        let (rep, len) = if after.starts_with("&amp;") {
+            ("&", 5)
+        } else if after.starts_with("&lt;") {
+            ("<", 4)
+        } else if after.starts_with("&gt;") {
+            (">", 4)
+        } else if after.starts_with("&quot;") {
+            ("\"", 6)
+        } else if after.starts_with("&#39;") {
+            ("'", 5)
+        } else if after.starts_with("&apos;") {
+            ("'", 6)
+        } else {
+            ("&", 1)
+        };
+        out.push_str(rep);
+        rest = &after[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// "2024-01-02T03:04:05+00:00" -> unix ts
@@ -352,9 +408,15 @@ pub fn format_saved_minutes(m: f64) -> String {
 
 /// 1234 -> "1.2K"
 pub fn compact_count(n: u64) -> String {
-    match n {
-        0..=999 => n.to_string(),
-        1_000..=999_999 => format!("{:.1}K", n as f64 / 1e3).replace(".0K", "K"),
-        _ => format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M"),
+    let (val, suf) = match n {
+        0..=999 => return n.to_string(),
+        1_000..=999_999 => (n as f64 / 1e3, 'K'),
+        _ => (n as f64 / 1e6, 'M'),
+    };
+    let mut s = format!("{val:.1}");
+    if s.ends_with(".0") {
+        s.truncate(s.len() - 2);
     }
+    s.push(suf);
+    s
 }

@@ -10,10 +10,14 @@ pub fn text(v: &Value) -> String {
         return s.to_string();
     }
     if let Some(runs) = v.get("runs").and_then(Value::as_array) {
-        return runs
-            .iter()
-            .filter_map(|r| r.get("text").and_then(Value::as_str))
-            .collect::<String>();
+        let cap: usize = runs.iter().filter_map(|r| r.get("text").and_then(Value::as_str)).map(str::len).sum();
+        let mut out = String::with_capacity(cap);
+        for r in runs {
+            if let Some(s) = r.get("text").and_then(Value::as_str) {
+                out.push_str(s);
+            }
+        }
+        return out;
     }
     if let Some(s) = v.get("content").and_then(Value::as_str) {
         return s.to_string();
@@ -502,7 +506,17 @@ pub fn compact_number(n: u64) -> String {
 }
 
 fn trim_dec(v: f64, suf: &str) -> String {
-    if v >= 100.0 { format!("{:.0}{suf}", v) } else { format!("{:.1}{suf}", v).replace(".0", "") }
+    let mut s = if v >= 100.0 {
+        format!("{:.0}", v)
+    } else {
+        let mut s = format!("{:.1}", v);
+        if s.ends_with(".0") {
+            s.truncate(s.len() - 2);
+        }
+        s
+    };
+    s.push_str(suf);
+    s
 }
 
 #[cfg(test)]

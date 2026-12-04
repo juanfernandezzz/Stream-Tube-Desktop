@@ -122,6 +122,7 @@ fn main() {
         return;
     }
     store::init();
+    store::sweep_temp_files();
     api::web::sweep_cookie_files();
     perf::mark("store");
     display::choose();

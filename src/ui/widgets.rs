@@ -582,6 +582,9 @@ pub fn comment_body(id: impl Into<SharedString>, c: &crate::api::types::Comment,
                         OPEN_COMMENTS.with(|o| {
                             let mut o = o.borrow_mut();
                             if !o.remove(&toggle_id) {
+                                if o.len() >= 512 {
+                                    o.clear();
+                                }
                                 o.insert(toggle_id.clone());
                             }
                         });

@@ -182,6 +182,10 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
 
 /// Decoded images above this are freed, least recently shown first.
 const BUDGET_BYTES: usize = 48 * 1024 * 1024;
+/// Cap total entries (including failed/empty slots) so infinite scroll stays bounded.
+const MAX_ENTRIES: usize = 600;
+/// Never evict images drawn within this many recent load calls (keeps the visible viewport warm).
+const RECENT_TICK_WINDOW: u64 = 128;
 
 struct Entry {
     item: Slot,
@@ -196,6 +200,7 @@ pub struct LruImageCache {
     items: HashMap<u64, Entry>,
     gen_: u64,
     tick: u64,
+    total_bytes: usize,
 }
 
 #[derive(Clone)]
@@ -203,7 +208,7 @@ pub struct Images(pub Entity<LruImageCache>);
 impl Global for Images {}
 
 pub fn init(cx: &mut App) -> Entity<LruImageCache> {
-    let e = cx.new(|_| LruImageCache { items: HashMap::new(), gen_: 0, tick: 0 });
+    let e = cx.new(|_| LruImageCache { items: HashMap::new(), gen_: 0, tick: 0, total_bytes: 0 });
     cx.set_global(Images(e.clone()));
     // STREAMTUBE_IMAGE_STATS=<file>: write what the cache holds every few seconds (diagnostics)
     if let Some(path) = std::env::var_os("STREAMTUBE_IMAGE_STATS") {
@@ -247,40 +252,60 @@ impl ImageCache for LruImageCache {
     fn load(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         self.tick += 1;
         let (g, t) = (self.gen_, self.tick);
-        let e = self.items.entry(key(resource)).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, bytes: 0 });
+        let k = key(resource);
+        let inserted = !self.items.contains_key(&k);
+        let e = self.items.entry(k).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, bytes: 0 });
         e.used_gen = g;
         e.used_tick = t;
         let r = e.item.use_image(window);
+        let mut sized = false;
         if e.bytes == 0 {
             if let Some(Ok(img)) = &r {
-                e.bytes = size_of(img);
+                let bytes = size_of(img);
+                e.bytes = bytes;
+                self.total_bytes += bytes;
+                sized = true;
             }
+        }
+        if (sized && self.total_bytes > BUDGET_BYTES) || (inserted && self.items.len() > MAX_ENTRIES) {
+            self.trim_with_cutoff(true, cx);
         }
         r
     }
 }
 
 impl LruImageCache {
-    fn total(&self) -> usize {
-        self.items.values().map(|e| e.bytes).sum()
+    /// Frees images not drawn recently until the cache is within byte and entry budgets.
+    fn trim(&mut self, cx: &mut App) -> bool {
+        self.trim_with_cutoff(false, cx)
     }
 
-    /// Frees images not drawn on the current page until the cache is within budget.
-    fn trim(&mut self, cx: &mut App) -> bool {
-        let mut total = self.total();
-        if total <= BUDGET_BYTES {
+    fn trim_with_cutoff(&mut self, same_page: bool, cx: &mut App) -> bool {
+        if self.total_bytes <= BUDGET_BYTES && self.items.len() <= MAX_ENTRIES {
             return false;
         }
         let gen_ = self.gen_;
-        let mut old: Vec<(u64, u64, u64)> = self.items.iter().filter(|(_, e)| e.used_gen < gen_).map(|(k, e)| (e.used_gen, e.used_tick, *k)).collect();
+        let min_keep_tick = self.tick.saturating_sub(RECENT_TICK_WINDOW);
+        let mut old: Vec<(u64, u64, u64)> = self
+            .items
+            .iter()
+            .filter(|(_, e)| {
+                if same_page {
+                    e.used_gen < gen_ || e.used_tick < min_keep_tick
+                } else {
+                    e.used_gen < gen_ || (self.items.len() > MAX_ENTRIES && e.used_tick < min_keep_tick)
+                }
+            })
+            .map(|(k, e)| (e.used_gen, e.used_tick, *k))
+            .collect();
         old.sort_unstable();
         let mut freed = false;
         for (_, _, k) in old {
-            if total <= BUDGET_BYTES * 3 / 4 {
+            if self.total_bytes <= BUDGET_BYTES * 3 / 4 && self.items.len() <= MAX_ENTRIES * 3 / 4 {
                 break;
             }
             if let Some(e) = self.items.remove(&k) {
-                total = total.saturating_sub(e.bytes);
+                self.total_bytes = self.total_bytes.saturating_sub(e.bytes);
                 if let Some(Ok(img)) = e.item.get() {
                     cx.drop_image(img, None);
                 }

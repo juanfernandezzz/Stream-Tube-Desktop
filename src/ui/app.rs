@@ -584,6 +584,7 @@ impl Tab {
 /// At most this many tabs; more would only hold pages nobody looks at.
 const MAX_TABS: usize = 12;
 const MAX_BACKGROUND_PLAYERS: usize = 2;
+const MAX_HISTORY: usize = 24;
 
 #[cfg(all(test, windows))]
 mod tab_playback_smoke {
@@ -810,6 +811,7 @@ pub struct AppView {
     music_bar: Entity<super::music::MusicBar>,
     /// Mini player placement: distance from the window's right and bottom edges, and width
     mini_geom: (f32, f32, f32),
+    mini_press: Option<Point<Pixels>>,
     mini_drag: Option<MiniDrag>,
     /// the last press on the mini player's title moved it (so its click doesn't open the video)
     mini_dragged: bool,
@@ -846,6 +848,12 @@ pub struct AppView {
     dl_panel: bool,
     _subs: Vec<Subscription>,
     had_mini_video: bool,
+}
+
+pub(crate) fn start_mini_move(origin: Point<Pixels>, pos: Point<Pixels>, window: &Window, cx: &mut App) {
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|m| m.0.upgrade()) {
+        app.update(cx, |this, cx| this.begin_mini_move_at(origin, pos, window, cx));
+    }
 }
 
 impl AppView {
@@ -1091,6 +1099,7 @@ impl AppView {
             mini_view,
             music_bar,
             mini_geom: load_mini_geom(),
+            mini_press: None,
             mini_drag: None,
             mini_dragged: false,
             main_view,
@@ -1581,6 +1590,13 @@ impl AppView {
             .into_any_element()
     }
 
+    fn push_history(&mut self, route: Route, page: AnyView) {
+        self.history.push((route, page));
+        if self.history.len() > MAX_HISTORY {
+            self.history.remove(0);
+        }
+    }
+
     pub fn go(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         // items without a known channel/video/playlist have nothing to open
         match &route {
@@ -1612,10 +1628,7 @@ impl AppView {
         let old_route = std::mem::replace(&mut self.route, route);
         let old_page = std::mem::replace(&mut self.page, page);
         // Don't keep stale watch pages in history for the same video
-        self.history.push((old_route, old_page));
-        if self.history.len() > 40 {
-            self.history.remove(0);
-        }
+        self.push_history(old_route, old_page);
         self.forward.clear();
         window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
         window.focus(&self.focus, cx);
@@ -2004,7 +2017,7 @@ impl AppView {
             crate::ui::slot::clear_slot(cx);
             let cur_r = std::mem::replace(&mut self.route, r);
             let cur_p = std::mem::replace(&mut self.page, p);
-            self.history.push((cur_r, cur_p));
+            self.push_history(cur_r, cur_p);
             if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
                 toggle_fullscreen(window, cx);
             }
@@ -3187,11 +3200,12 @@ impl AppView {
         let is_short = video.is_short;
         let (right, bottom, w) = self.mini_geom;
         let h = w * 9.0 / 16.0;
-        let start = |resize: bool| {
-            cx.listener(move |this: &mut Self, ev: &MouseDownEvent, _, cx| {
+        let start_resize = || {
+            cx.listener(|this: &mut Self, ev: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
+                this.mini_press = None;
                 let (right, bottom, w) = this.mini_geom;
-                this.mini_drag = Some(MiniDrag { resize, start: ev.position, right, bottom, w, moved: false });
+                this.mini_drag = Some(MiniDrag { resize: true, start: ev.position, right, bottom, w, moved: false });
                 cx.notify();
             })
         };
@@ -3221,8 +3235,11 @@ impl AppView {
                         .py_2()
                         // drag to move; a click without dragging opens the video
                         .cursor_grab()
-                        .on_mouse_down(MouseButton::Left, start(false))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                            this.mini_press = Some(ev.position);
+                        }))
                         .on_click(cx.listener(move |this, _, window, cx| {
+                            this.mini_press = None;
                             if std::mem::take(&mut this.mini_dragged) {
                                 return;
                             }
@@ -3237,12 +3254,22 @@ impl AppView {
                         .child(div().text_xs().text_color(p.text2).truncate().child(video.channel_name.clone())),
                 )
                 // resize from the top and left edges (the player is anchored bottom-right);
-                // thin strips, so the player's own buttons stay clickable
-                .child(deferred(div().id("mini-resize-top").absolute().top_0().left_0().right_0().h(px(6.)).cursor(CursorStyle::ResizeUpDown).on_mouse_down(MouseButton::Left, start(true))))
-                .child(deferred(div().id("mini-resize-left").absolute().top_0().left_0().bottom_0().w(px(6.)).cursor(CursorStyle::ResizeLeftRight).on_mouse_down(MouseButton::Left, start(true))))
-                .child(deferred(div().id("mini-resize-corner").absolute().top_0().left_0().size(px(12.)).cursor(CursorStyle::ResizeUpLeftDownRight).on_mouse_down(MouseButton::Left, start(true))))
+                // thin strips above the video slot so buttons stay clickable
+                .child(deferred(div().id("mini-resize-top").absolute().top_0().left(px(12.)).right(px(28.)).h(px(5.)).cursor(CursorStyle::ResizeUpDown).on_mouse_down(MouseButton::Left, start_resize())).with_priority(9))
+                .child(deferred(div().id("mini-resize-left").absolute().top(px(28.)).left_0().bottom_0().w(px(5.)).cursor(CursorStyle::ResizeLeftRight).on_mouse_down(MouseButton::Left, start_resize())).with_priority(9))
+                .child(deferred(div().id("mini-resize-corner").absolute().top_0().left_0().size(px(12.)).cursor(CursorStyle::ResizeUpLeftDownRight).on_mouse_down(MouseButton::Left, start_resize())).with_priority(9))
                 .into_any_element(),
         )
+    }
+
+    fn begin_mini_move_at(&mut self, origin: Point<Pixels>, pos: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let (right, bottom, w) = self.mini_geom;
+        let dx: f32 = (pos.x - origin.x).into();
+        let dy: f32 = (pos.y - origin.y).into();
+        let vp = window.viewport_size();
+        self.mini_drag = Some(MiniDrag { resize: false, start: origin, right, bottom, w, moved: true });
+        self.mini_geom = clamp_mini((right - dx, bottom - dy, w), vp.width.into(), vp.height.into());
+        cx.notify();
     }
 
     /// While the mini player is dragged: a layer over the whole window that follows
@@ -3250,7 +3277,7 @@ impl AppView {
     fn render_mini_drag(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.mini_drag.as_ref()?;
         Some(
-            // deferred: above the mini player's video, which `Shell` draws over this view
+            // deferred above the mini player's video, which `Shell` draws over this view
             deferred(div()
                 .id("mini-drag")
                 .absolute()
@@ -3284,6 +3311,7 @@ impl AppView {
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_mini_drag(cx)))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_mini_drag(cx)))
                 )
+                .with_priority(10)
                 .into_any_element(),
         )
     }
@@ -3893,7 +3921,7 @@ impl Render for AppView {
                     let page = build_page(&r, window, cx);
                     let old = std::mem::replace(&mut self.route, r);
                     let old_page = std::mem::replace(&mut self.page, page);
-                    self.history.push((old, old_page));
+                    self.push_history(old, old_page);
                 }
             }
         }
@@ -3931,7 +3959,20 @@ impl Render for AppView {
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _, window, cx| this.forward(window, cx)),
-            );
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if let Some(origin) = this.mini_press {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.mini_press = None;
+                    } else if (ev.position - origin).magnitude() >= 5.0 {
+                        this.mini_press = None;
+                        this.begin_mini_move_at(origin, ev.position, window, cx);
+                    }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
+                this.mini_press = None;
+            }));
         if !is_shorts {
             crate::player::shorts_preload::clear();
         }

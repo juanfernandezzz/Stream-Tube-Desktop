@@ -38,13 +38,16 @@ fn pending() -> &'static Mutex<HashSet<String>> {
 
 /// Returns (title, thumbnail) possibly replaced by DeArrow.
 pub fn branded(v: &VideoItem, cx: &mut App) -> (String, String) {
-    let s = store::settings_snapshot();
+    branded_with(v, &store::settings_snapshot(), cx)
+}
+
+fn branded_with(v: &VideoItem, s: &store::Settings, cx: &mut App) -> (String, String) {
     if !s.dearrow_titles && !s.dearrow_thumbnails {
         return (v.title.clone(), v.thumbnail.clone());
     }
     match crate::api::services::branding_cached(&v.id) {
         Some(Some(b)) => {
-            let title = if s.dearrow_titles { b.title.clone().unwrap_or(v.title.clone()) } else { v.title.clone() };
+            let title = if s.dearrow_titles { b.title.clone().unwrap_or_else(|| v.title.clone()) } else { v.title.clone() };
             let thumb = match (s.dearrow_thumbnails, b.thumbnail_time) {
                 (true, Some(t)) => crate::api::services::dearrow_thumbnail_url(&v.id, t),
                 _ => v.thumbnail.clone(),
@@ -72,7 +75,10 @@ pub fn branded(v: &VideoItem, cx: &mut App) -> (String, String) {
 // ───────────────────────── shared pieces ─────────────────────────
 
 pub fn meta_line(v: &VideoItem) -> String {
-    let s = store::settings_snapshot();
+    meta_line_with(v, &store::settings_snapshot())
+}
+
+fn meta_line_with(v: &VideoItem, s: &store::Settings) -> String {
     let mut parts = Vec::new();
     if !s.hide_view_counts {
         if let Some(vw) = &v.views_text {
@@ -285,7 +291,7 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
 }
 
 fn is_watched_in_history(id: &str) -> bool {
-    store::progress_map().contains_key(id)
+    store::playback_position(id).is_some()
 }
 
 fn more_button(id: SharedString, v: &VideoItem, cx: &App) -> Stateful<Div> {
@@ -427,12 +433,13 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
         return shorts_card(v, width.min(px(240.)), cx);
     }
     let p = pal(cx);
-    let (title, thumb) = branded(v, cx);
+    let s = store::settings_snapshot();
+    let (title, thumb) = branded_with(v, &s, cx);
     let h = width * (9. / 16.);
     let route = watch_route(v);
     let channel_route = v.channel_id.clone().map(Route::Channel);
-    let meta = meta_line(v);
-    let show_avatar = show_channel && !store::settings_snapshot().hide_channel_avatars;
+    let meta = meta_line_with(v, &s);
+    let show_avatar = show_channel && !s.hide_channel_avatars;
     div()
         .id(SharedString::from(format!("vc-{}", v.id)))
         .on_hover(prefetch_hover(&v.id))
@@ -515,8 +522,9 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
 
 pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
     let p = pal(cx);
-    let (title, thumb) = branded(v, cx);
-    let route = if store::settings_snapshot().shorts_in_player {
+    let s = store::settings_snapshot();
+    let (title, thumb) = branded_with(v, &s, cx);
+    let route = if s.shorts_in_player {
         watch_route(v)
     } else {
         Route::Shorts(Some(v.id.clone()))
@@ -563,10 +571,11 @@ pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
 
 pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
     let p = pal(cx);
-    let (title, thumb) = branded(v, cx);
+    let s = store::settings_snapshot();
+    let (title, thumb) = branded_with(v, &s, cx);
     let route = watch_route(v);
     let channel_route = v.channel_id.clone().map(Route::Channel);
-    let meta = meta_line(v);
+    let meta = meta_line_with(v, &s);
     div()
         .id(SharedString::from(format!("vr-{}", v.id)))
         .on_hover(prefetch_hover(&v.id))

@@ -630,6 +630,33 @@ pub fn init() {
     let _ = settings_snapshot();
 }
 
+/// Removes stale temporary directories and partial downloads left behind in `dir`
+/// by previous sessions or crashes (called at single-instance startup).
+pub fn sweep_temp_files() {
+    sweep_temp_files_in(&data_dir());
+}
+
+fn sweep_temp_files_in(dir: &std::path::Path) {
+    for sub in ["playback-cache", "update", "ffmpeg-download", "signin-browser"] {
+        let p = dir.join(sub);
+        if p.exists() {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+    let _ = std::fs::remove_file(dir.join("streamtube-play.m3u"));
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+        if name.starts_with("signin-browser-") && path.is_dir() {
+            let _ = std::fs::remove_dir_all(path);
+        } else if name.ends_with(".part") && path.is_file() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn load_setting_json<T: for<'de> Deserialize<'de>>(key: &str) -> Option<T> {
     let conn = db().lock();
     let v: Option<String> = conn
@@ -1691,5 +1718,31 @@ mod progress_queue_tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert_eq!(read(), Some(77.0));
+    }
+
+    #[test]
+    fn sweep_temp_files_cleans_stale_artifacts_only() {
+        let dir = std::env::temp_dir().join(format!("st-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("playback-cache")).unwrap();
+        std::fs::create_dir_all(dir.join("update")).unwrap();
+        std::fs::create_dir_all(dir.join("ffmpeg-download")).unwrap();
+        std::fs::create_dir_all(dir.join("signin-browser-abc")).unwrap();
+        std::fs::create_dir_all(dir.join("ffmpeg")).unwrap();
+        std::fs::write(dir.join("yt-dlp.exe.part"), b"partial").unwrap();
+        std::fs::write(dir.join("streamtube-play.m3u"), b"#EXTM3U\n").unwrap();
+        std::fs::write(dir.join("settings.json"), b"{}").unwrap();
+
+        sweep_temp_files_in(&dir);
+
+        assert!(!dir.join("playback-cache").exists());
+        assert!(!dir.join("update").exists());
+        assert!(!dir.join("ffmpeg-download").exists());
+        assert!(!dir.join("signin-browser-abc").exists());
+        assert!(!dir.join("yt-dlp.exe.part").exists());
+        assert!(!dir.join("streamtube-play.m3u").exists());
+        assert!(dir.join("ffmpeg").exists());
+        assert!(dir.join("settings.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

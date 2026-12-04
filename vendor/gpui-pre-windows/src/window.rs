@@ -103,6 +103,7 @@ pub(crate) struct WindowsWindowInner {
     system_settings: WindowsSystemSettings,
     pub(crate) handle: AnyWindowHandle,
     pub(crate) hide_title_bar: bool,
+    pub(crate) is_popup: bool,
     pub(crate) is_movable: bool,
     pub(crate) is_resizable: bool,
     pub(crate) is_minimizable: bool,
@@ -294,6 +295,7 @@ impl WindowsWindowInner {
             state,
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
+            is_popup: context.is_popup,
             is_movable: context.is_movable,
             is_resizable: context.is_resizable,
             is_minimizable: context.is_minimizable,
@@ -419,6 +421,7 @@ struct WindowCreateContext {
     inner: Option<Result<Rc<WindowsWindowInner>>>,
     handle: AnyWindowHandle,
     hide_title_bar: bool,
+    is_popup: bool,
     display: WindowsDisplay,
     is_movable: bool,
     is_resizable: bool,
@@ -494,8 +497,14 @@ impl WindowsWindow {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
+        // Stream Tube patch: allow resizable PopUp windows (PiP) to have a thick resize frame.
+        let is_popup = params.kind == WindowKind::PopUp;
+        let (mut dwexstyle, dwstyle) = if is_popup {
+            let mut dwstyle = WINDOW_STYLE(0x0);
+            if params.is_resizable {
+                dwstyle |= WS_THICKFRAME;
+            }
+            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, dwstyle)
         } else {
             let mut dwstyle = WS_SYSMENU;
 
@@ -545,6 +554,7 @@ impl WindowsWindow {
             inner: None,
             handle,
             hide_title_bar,
+            is_popup,
             display,
             is_movable: params.is_movable,
             is_resizable: params.is_resizable,

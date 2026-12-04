@@ -12,6 +12,8 @@ pub struct PipView {
     view: Entity<PlayerView>,
     player: Entity<Player>,
     focus: FocusHandle,
+    ratio: f32,
+    _sub: Subscription,
 }
 
 pub fn handle(cx: &App) -> Option<AnyWindowHandle> {
@@ -30,6 +32,50 @@ pub(crate) fn owner(cx: &App) -> Option<Entity<Player>> {
     cx.try_global::<PipWindow>().and_then(|p| p.0.as_ref().map(|(_, player)| player.clone()))
 }
 
+fn video_ratio(pl: &Player) -> f32 {
+    let (vw, vh) = pl.video_size;
+    let is_short = pl.video.as_ref().is_some_and(|v| v.is_short);
+    if vw > 0.0 && vh > 0.0 {
+        (vw as f32 / vh as f32).clamp(0.4, 2.5)
+    } else if is_short {
+        9.0 / 16.0
+    } else {
+        16.0 / 9.0
+    }
+}
+
+fn sizes_for_ratio(ratio: f32) -> (Size<Pixels>, Size<Pixels>) {
+    const MIN_SHORT: f32 = 144.0;
+    if ratio >= 1.0 {
+        let w = (270.0 * ratio).clamp(320.0, 560.0);
+        (size(px(w), px(w / ratio)), gpui_kit::size(px(MIN_SHORT * ratio), px(MIN_SHORT)))
+    } else {
+        let h = (270.0 / ratio).clamp(360.0, 540.0);
+        (size(px(h * ratio), px(h)), gpui_kit::size(px(MIN_SHORT), px(MIN_SHORT / ratio)))
+    }
+}
+
+fn set_window_aspect_ratio(window: &Window, ratio: f32) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::{HANDLE, HWND};
+        use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+        use windows::core::w;
+        if let Ok(h) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(w) = h.as_raw() {
+                let hwnd = HWND(w.hwnd.get() as *mut core::ffi::c_void);
+                let bits = ratio.max(0.1).to_bits() as usize as *mut core::ffi::c_void;
+                unsafe {
+                    let _ = SetPropW(hwnd, w!("StreamTube::PipAspectRatio"), Some(HANDLE(bits)));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (window, ratio);
+}
+
 pub fn open(cx: &mut App) {
     let active = player(cx);
     if let Some(h) = handle(cx) {
@@ -39,24 +85,8 @@ pub fn open(cx: &mut App) {
             let _ = h.update(cx, |_, window, cx| close(window, cx));
         }
     }
-    let (vw, vh, is_short) = {
-        let pl = active.read(cx);
-        (pl.video_size.0, pl.video_size.1, pl.video.as_ref().is_some_and(|v| v.is_short))
-    };
-    let ratio = if vw > 0.0 && vh > 0.0 {
-        (vw as f32 / vh as f32).clamp(0.4, 2.5)
-    } else if is_short {
-        9.0 / 16.0
-    } else {
-        16.0 / 9.0
-    };
-    let (size, min_size) = if ratio >= 1.0 {
-        let w = (270.0 * ratio).clamp(320.0, 560.0);
-        (size(px(w), px(w / ratio)), gpui_kit::size(px(256.), px(144.)))
-    } else {
-        let h = (270.0 / ratio).clamp(360.0, 540.0);
-        (size(px(h * ratio), px(h)), gpui_kit::size(px(144.), px(256.)))
-    };
+    let ratio = video_ratio(active.read(cx));
+    let (size, min_size) = sizes_for_ratio(ratio);
     let origin = cx
         .primary_display()
         .map(|d| {
@@ -87,7 +117,11 @@ pub fn open(cx: &mut App) {
         });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        cx.new(|_| PipView { view, player: pl, focus })
+        set_window_aspect_ratio(window, ratio);
+        cx.new(|cx| {
+            let sub = cx.observe(&pl, |_, _, cx| cx.notify());
+            PipView { view, player: pl, focus, ratio, _sub: sub }
+        })
     });
     match res {
         Ok((h, _)) => {
@@ -100,6 +134,17 @@ pub fn open(cx: &mut App) {
         Err(e) => toast(cx, crate::ui::friendly_error(&e.to_string())),
     }
     cx.refresh_windows();
+}
+
+pub fn return_to_app(window: &mut Window, cx: &mut App) {
+    let main = main_window(cx);
+    close(window, cx);
+    if let Some(main) = main {
+        let _ = main.update(cx, |_, window, _| {
+            super::app::restore_window(window);
+            window.activate_window();
+        });
+    }
 }
 
 pub fn close(window: &mut Window, cx: &mut App) {
@@ -279,6 +324,24 @@ impl PipView {
 
 impl Render for PipView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_ratio = video_ratio(self.player.read(cx));
+        if (current_ratio - self.ratio).abs() > 0.01 {
+            self.ratio = current_ratio;
+            set_window_aspect_ratio(window, current_ratio);
+            let cur = window.viewport_size();
+            let area = (f32::from(cur.width) * f32::from(cur.height)).max(320.0 * 180.0);
+            let (_, min_size) = sizes_for_ratio(current_ratio);
+            let min_w = f32::from(min_size.width);
+            let max_size = window
+                .display(cx)
+                .map(|d| d.bounds().size)
+                .unwrap_or_else(|| size(px(1920.), px(1080.)));
+            let max_w = (f32::from(max_size.width) * 0.85)
+                .min(f32::from(max_size.height) * 0.85 * current_ratio)
+                .max(min_w);
+            let new_w = (area * current_ratio).sqrt().clamp(min_w, max_w);
+            window.resize(size(px(new_w.round()), px((new_w / current_ratio).round())));
+        }
         let menu = cx
             .try_global::<super::app::OpenMenuWindow>()
             .and_then(|w| w.0)
@@ -325,6 +388,21 @@ impl Render for PipView {
                     )
                     .child(
                         div()
+                            .id("pip-return")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(32.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
+                            .child(icon("maximize-2").size_4().text_color(white()))
+                            .on_click(|_, window, cx| {
+                                cx.stop_propagation();
+                                return_to_app(window, cx);
+                            }),
+                    )
+                    .child(
+                        div()
                             .id("pip-close")
                             .flex()
                             .items_center()
@@ -340,5 +418,19 @@ impl Render for PipView {
                     ),
             )
             .children(menu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sizes_for_ratio;
+
+    #[test]
+    fn ratio_sizes_preserve_aspect_for_landscape_portrait_and_arbitrary_videos() {
+        for ratio in [16.0 / 9.0, 9.0 / 16.0, 4.0 / 3.0, 21.0 / 9.0, 1.0] {
+            let (sz, min_sz) = sizes_for_ratio(ratio);
+            assert!((f32::from(sz.width) / f32::from(sz.height) - ratio).abs() < 0.01);
+            assert!((f32::from(min_sz.width) / f32::from(min_sz.height) - ratio).abs() < 0.01);
+        }
     }
 }

@@ -214,6 +214,7 @@ fn cache() -> &'static parking_lot::Mutex<Cache> {
 }
 
 const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
+const CACHE_MAX: usize = 256;
 
 fn cache_get(id: &str) -> Option<StreamInfo> {
     let c = cache().lock();
@@ -226,6 +227,11 @@ fn cache_put(id: &str, info: &StreamInfo) {
     }
     let mut c = cache().lock();
     c.retain(|_, (_, t)| t.elapsed() < CACHE_TTL);
+    if c.len() >= CACHE_MAX && !c.contains_key(id) {
+        if let Some(oldest) = c.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) {
+            c.remove(&oldest);
+        }
+    }
     c.insert(id.to_string(), (info.clone(), std::time::Instant::now()));
 }
 

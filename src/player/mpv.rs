@@ -688,21 +688,10 @@ impl Mpv {
                         continue;
                     }
                     // one pass: copy each pixel out with its padding byte set to opaque
-                    // (the buffer is 64-byte aligned, so reading it as u32 is fine)
-                    let src = std::slice::from_raw_parts(buf.as_ptr() as *const u32, bytes / 4);
-                    let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
                     // a frame the UI never picked up gives its buffer back; otherwise a
                     // fresh one, written once (not zeroed first: ~8 MB a frame at 1080p)
                     let mut data = r.frame.lock().take().map(|f| f.data).filter(|d| d.capacity() >= bytes).unwrap_or_default();
-                    data.clear();
-                    data.reserve_exact(bytes);
-                    for (d, s) in data.spare_capacity_mut()[..bytes].chunks_exact_mut(4).zip(src) {
-                        for (o, b) in d.iter_mut().zip((s | opaque).to_ne_bytes()) {
-                            o.write(b);
-                        }
-                    }
-                    // SAFETY: the loop above wrote all `bytes` bytes (bytes is w*h*4, src has w*h pixels)
-                    data.set_len(bytes);
+                    copy_bgr0_as_bgra(&buf, &mut data, bytes);
                     // Resizing the window and redrawing subtitles can both
                     // repaint the last picture while the decoder is stuck.
                     let new_picture = if info_result >= 0 {
@@ -754,8 +743,12 @@ impl Mpv {
 
     pub fn command(&self, args: &[&str]) -> Result<()> {
         let (_, f) = lib()?;
-        let cs: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap_or_default()).collect();
-        let mut ptrs: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
+        let mut cs: smallvec::SmallVec<[CString; 8]> = smallvec::SmallVec::with_capacity(args.len());
+        for a in args {
+            cs.push(CString::new(*a).unwrap_or_default());
+        }
+        let mut ptrs: smallvec::SmallVec<[*const c_char; 9]> = smallvec::SmallVec::with_capacity(cs.len() + 1);
+        ptrs.extend(cs.iter().map(|c| c.as_ptr()));
         ptrs.push(std::ptr::null());
         let rc = unsafe { (f.command_async)(self.h.0, 0, ptrs.as_mut_ptr()) };
         if rc < 0 { Err(anyhow!("mpv command {:?}: {}", args.first(), err_str(rc))) } else { Ok(()) }
@@ -763,8 +756,12 @@ impl Mpv {
 
     pub fn command_sync(&self, args: &[&str]) -> Result<()> {
         let (_, f) = lib()?;
-        let cs: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap_or_default()).collect();
-        let mut ptrs: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
+        let mut cs: smallvec::SmallVec<[CString; 8]> = smallvec::SmallVec::with_capacity(args.len());
+        for a in args {
+            cs.push(CString::new(*a).unwrap_or_default());
+        }
+        let mut ptrs: smallvec::SmallVec<[*const c_char; 9]> = smallvec::SmallVec::with_capacity(cs.len() + 1);
+        ptrs.extend(cs.iter().map(|c| c.as_ptr()));
         ptrs.push(std::ptr::null());
         let rc = unsafe { (f.command)(self.h.0, ptrs.as_mut_ptr()) };
         if rc < 0 { Err(anyhow!("mpv command {:?}: {}", args.first(), err_str(rc))) } else { Ok(()) }
@@ -774,40 +771,41 @@ impl Mpv {
     // dispatch lock while the core thread is opening or tearing down a stream
     pub fn set(&self, name: &str, value: &str) {
         if let Ok((_, f)) = lib() {
-            let n = CString::new(name).unwrap_or_default();
-            let v = CString::new(value).unwrap_or_default();
-            let mut p: *const c_char = v.as_ptr();
-            unsafe {
-                (f.set_property_async)(self.h.0, 0, n.as_ptr(), MPV_FORMAT_STRING, &mut p as *mut *const c_char as *mut c_void);
-            }
+            with_cstr_lossy(name, |n| {
+                with_cstr_lossy(value, |v| {
+                    let mut p: *const c_char = v.as_ptr();
+                    unsafe {
+                        (f.set_property_async)(self.h.0, 0, n.as_ptr(), MPV_FORMAT_STRING, &mut p as *mut *const c_char as *mut c_void);
+                    }
+                });
+            });
         }
     }
 
     pub fn set_f64(&self, name: &str, mut value: f64) {
         if let Ok((_, f)) = lib() {
-            let n = CString::new(name).unwrap_or_default();
-            unsafe {
+            with_cstr_lossy(name, |n| unsafe {
                 (f.set_property_async)(self.h.0, 0, n.as_ptr(), MPV_FORMAT_DOUBLE, &mut value as *mut f64 as *mut c_void);
-            }
+            });
         }
     }
 
     pub fn set_flag(&self, name: &str, value: bool) {
         if let Ok((_, f)) = lib() {
-            let n = CString::new(name).unwrap_or_default();
             let mut v: c_int = value as c_int;
-            unsafe {
+            with_cstr_lossy(name, |n| unsafe {
                 (f.set_property_async)(self.h.0, 0, n.as_ptr(), MPV_FORMAT_FLAG, &mut v as *mut c_int as *mut c_void);
-            }
+            });
         }
     }
 
     pub fn get_f64(&self, name: &str) -> Option<f64> {
         let (_, f) = lib().ok()?;
-        let n = CString::new(name).ok()?;
         let mut v: f64 = 0.0;
         let t = std::time::Instant::now();
-        let rc = unsafe { (f.get_property)(self.h.0, n.as_ptr(), MPV_FORMAT_DOUBLE, &mut v as *mut f64 as *mut c_void) };
+        let rc = with_cstr(name, |n| unsafe {
+            (f.get_property)(self.h.0, n.as_ptr(), MPV_FORMAT_DOUBLE, &mut v as *mut f64 as *mut c_void)
+        })?;
         if crate::perf::on() && t.elapsed() > std::time::Duration::from_millis(30) {
             eprintln!("[mpv] slow get {name}: {:?} on {:?}", t.elapsed(), std::thread::current().name());
         }
@@ -816,10 +814,11 @@ impl Mpv {
 
     pub fn get_string(&self, name: &str) -> Option<String> {
         let (_, f) = lib().ok()?;
-        let n = CString::new(name).ok()?;
         let mut p: *mut c_char = std::ptr::null_mut();
         let t = std::time::Instant::now();
-        let rc = unsafe { (f.get_property)(self.h.0, n.as_ptr(), MPV_FORMAT_STRING, &mut p as *mut *mut c_char as *mut c_void) };
+        let rc = with_cstr(name, |n| unsafe {
+            (f.get_property)(self.h.0, n.as_ptr(), MPV_FORMAT_STRING, &mut p as *mut *mut c_char as *mut c_void)
+        })?;
         if crate::perf::on() && t.elapsed() > std::time::Duration::from_millis(30) {
             eprintln!("[mpv] slow get {name}: {:?} on {:?}", t.elapsed(), std::thread::current().name());
         }
@@ -866,4 +865,82 @@ fn err_str(rc: c_int) -> String {
         .ok()
         .map(|(_, f)| unsafe { CStr::from_ptr((f.error_string)(rc)).to_string_lossy().into_owned() })
         .unwrap_or_else(|| rc.to_string())
+}
+
+fn with_cstr<R>(s: &str, f: impl FnOnce(&CStr) -> R) -> Option<R> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 128 && !bytes.contains(&0) {
+        let mut buf = [0u8; 128];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: bytes contains no interior NUL and buf[bytes.len()] is 0.
+        let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&buf[..=bytes.len()]) };
+        Some(f(cstr))
+    } else {
+        let cstr = CString::new(s).ok()?;
+        Some(f(&cstr))
+    }
+}
+
+fn with_cstr_lossy<R>(s: &str, f: impl FnOnce(&CStr) -> R) -> R {
+    let bytes = s.as_bytes();
+    if bytes.len() < 128 && !bytes.contains(&0) {
+        let mut buf = [0u8; 128];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: bytes contains no interior NUL and buf[bytes.len()] is 0.
+        let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&buf[..=bytes.len()]) };
+        f(cstr)
+    } else {
+        let cstr = CString::new(s).unwrap_or_default();
+        f(&cstr)
+    }
+}
+
+/// Copies `bytes` of 64-byte-aligned `bgr0` blocks into `data`, forcing alpha = 0xFF.
+fn copy_bgr0_as_bgra(buf: &[Block], data: &mut Vec<u8>, bytes: usize) {
+    debug_assert!(bytes % 4 == 0 && bytes <= std::mem::size_of_val(buf));
+    data.clear();
+    data.reserve_exact(bytes);
+    let spare = &mut data.spare_capacity_mut()[..bytes];
+    if bytes % 8 == 0 && spare.as_ptr().align_offset(8) == 0 {
+        let count = bytes / 8;
+        let mask = u64::from_ne_bytes([0, 0, 0, 0xFF, 0, 0, 0, 0xFF]);
+        // SAFETY: `buf` is 64-byte aligned, `spare` was checked 8-byte aligned, both cover `count * 8 == bytes`.
+        let src = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u64, count) };
+        let dst = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr() as *mut std::mem::MaybeUninit<u64>, count) };
+        for (d, &s) in dst.iter_mut().zip(src) {
+            d.write(s | mask);
+        }
+    } else {
+        let src = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u32, bytes / 4) };
+        let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
+        for (d, &s) in spare.chunks_exact_mut(4).zip(src) {
+            for (o, b) in d.iter_mut().zip((s | opaque).to_ne_bytes()) {
+                o.write(b);
+            }
+        }
+    }
+    // SAFETY: both branches initialize every byte in `spare[..bytes]`.
+    unsafe { data.set_len(bytes) };
+}
+
+#[cfg(test)]
+mod frame_copy_tests {
+    use super::{Block, copy_bgr0_as_bgra};
+
+    #[test]
+    fn copies_bgr0_frames_with_opaque_alpha() {
+        let mut src = vec![Block([0; 64]); 2];
+        for (i, chunk) in unsafe { std::slice::from_raw_parts_mut(src.as_mut_ptr() as *mut u8, 128) }
+            .chunks_exact_mut(4)
+            .enumerate()
+        {
+            chunk.copy_from_slice(&[i as u8, (i * 3) as u8, (i * 7) as u8, 0]);
+        }
+        let mut dst = Vec::new();
+        copy_bgr0_as_bgra(&src, &mut dst, 128);
+        assert_eq!(dst.len(), 128);
+        for (i, px) in dst.chunks_exact(4).enumerate() {
+            assert_eq!(px, &[i as u8, (i * 3) as u8, (i * 7) as u8, 0xFF]);
+        }
+    }
 }

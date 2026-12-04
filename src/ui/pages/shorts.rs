@@ -203,7 +203,22 @@ impl ShortsPage {
             .detach();
         }
         self.load_more_if_needed(cx);
+        self.trim_history();
         cx.notify();
+    }
+
+    fn trim_history(&mut self) {
+        if self.slide.is_none() && self.idx > 45 && self.list.len() > 80 {
+            self.list.drain(..30);
+            self.idx -= 30;
+        }
+        if self.meta.len() > 60 || self.votes.len() > 60 {
+            let start = self.idx.saturating_sub(15);
+            let end = (self.idx + 20).min(self.list.len());
+            let keep: std::collections::HashSet<&str> = self.list[start..end].iter().map(|v| v.id.as_str()).collect();
+            self.meta.retain(|id, _| keep.contains(id.as_str()));
+            self.votes.retain(|id, _| keep.contains(id.as_str()));
+        }
     }
 
     fn load_more_if_needed(&mut self, cx: &mut Context<Self>) {

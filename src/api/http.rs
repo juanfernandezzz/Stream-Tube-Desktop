@@ -364,11 +364,19 @@ pub fn download_to(
 }
 
 pub fn urlencode(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() * 3);
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let unreserved = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+    if s.bytes().all(unreserved) {
+        return s.to_string();
+    }
+    let mut o = String::with_capacity(s.len() + 12);
     for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
-            _ => o.push_str(&format!("%{b:02X}")),
+        if unreserved(b) {
+            o.push(b as char);
+        } else {
+            o.push('%');
+            o.push(HEX[(b >> 4) as usize] as char);
+            o.push(HEX[(b & 0x0F) as usize] as char);
         }
     }
     o

@@ -429,16 +429,30 @@ fn format_timestamp(ms: u64) -> String {
 
 fn escape_payload(s: &str) -> String {
     // An empty line would terminate the WebVTT cue.
-    s.split('\n')
-        .map(|line| {
-            if line.is_empty() {
-                "&nbsp;".into()
-            } else {
-                line.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::with_capacity(s.len());
+    for (idx, line) in s.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if line.is_empty() {
+            out.push_str("&nbsp;");
+            continue;
+        }
+        let mut start = 0;
+        for (i, b) in line.bytes().enumerate() {
+            let rep = match b {
+                b'&' => "&amp;",
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                _ => continue,
+            };
+            out.push_str(&line[start..i]);
+            out.push_str(rep);
+            start = i + 1;
+        }
+        out.push_str(&line[start..]);
+    }
+    out
 }
 
 fn wrap_lines(text: &str) -> String {

@@ -28,6 +28,7 @@ pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_USER + 5;
 pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
+const PIP_ASPECT_PROP: PCWSTR = windows::core::w!("StreamTube::PipAspectRatio");
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -97,7 +98,8 @@ impl WindowsWindowInner {
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
             WM_SIZE => self.handle_size_msg(wparam, lparam),
-            WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
+            WM_SIZING => self.handle_sizing_msg(handle, wparam, lparam),
+            WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(handle, lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
@@ -206,8 +208,12 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
-        let min_size = self.state.min_size?;
+    fn handle_get_min_max_info_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        let min_size = if let Some(ratio) = window_aspect_ratio(handle) {
+            min_size_for_aspect(ratio)
+        } else {
+            self.state.min_size?
+        };
         let scale_factor = self.state.scale_factor.get();
         let boarder_offset = &self.state.border_offset;
 
@@ -219,6 +225,34 @@ impl WindowsWindowInner {
                 + boarder_offset.height_offset.get();
         }
         Some(0)
+    }
+
+    fn handle_sizing_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        let ratio = window_aspect_ratio(handle)?;
+        let scale_factor = self.state.scale_factor.get();
+        let bw = self.state.border_offset.width_offset.get();
+        let bh = self.state.border_offset.height_offset.get();
+        let min_size = min_size_for_aspect(ratio);
+        let min_cw = (min_size.width.scale(scale_factor).as_f32().round() as i32).max(1);
+        let min_ch = (min_size.height.scale(scale_factor).as_f32().round() as i32).max(1);
+        let max_client = monitor_max_client_size(handle, bw, bh);
+        let prev = self.state.logical_size.get();
+        let prev_cw = (prev.width.as_f32() * scale_factor).max(1.0);
+        let prev_ch = (prev.height.as_f32() * scale_factor).max(1.0);
+        let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
+        if lock_aspect_rect(
+            rect,
+            wparam.0 as u32,
+            ratio,
+            (prev_cw, prev_ch),
+            (bw, bh),
+            (min_cw, min_ch),
+            max_client,
+        ) {
+            Some(1)
+        } else {
+            None
+        }
     }
 
     fn handle_size_msg(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
@@ -326,6 +360,9 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+        unsafe {
+            let _ = RemovePropW(handle, PIP_ASPECT_PROP);
+        }
         let callback = { self.state.callbacks.close.take() };
         // Re-enable parent window if this was a modal dialog
         if let Some(parent_hwnd) = self.parent_hwnd {
@@ -1062,6 +1099,34 @@ impl WindowsWindowInner {
         };
 
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+        // Stream Tube patch: resizable PopUp windows (PiP) drag-resize on every edge and corner.
+        if self.is_popup && self.is_resizable && !self.state.is_maximized() {
+            let mut client = RECT::default();
+            if unsafe { GetClientRect(handle, &mut client) }.is_ok() {
+                let w = client.right - client.left;
+                let h = client.bottom - client.top;
+                let edge_x = (frame_x / 2).max(4);
+                let edge_y = (frame_y / 2).max(4);
+                let left = cursor_point.x < edge_x;
+                let right = cursor_point.x >= w - edge_x;
+                let top = cursor_point.y <= frame_y;
+                let bottom = cursor_point.y >= h - edge_y;
+                let hit = match (top, bottom, left, right) {
+                    (true, _, true, _) => Some(HTTOPLEFT),
+                    (true, _, _, true) => Some(HTTOPRIGHT),
+                    (_, true, true, _) => Some(HTBOTTOMLEFT),
+                    (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                    (true, _, _, _) => Some(HTTOP),
+                    (_, true, _, _) => Some(HTBOTTOM),
+                    (_, _, true, _) => Some(HTLEFT),
+                    (_, _, _, true) => Some(HTRIGHT),
+                    _ => None,
+                };
+                if let Some(code) = hit {
+                    return Some(code as _);
+                }
+            }
+        }
         if self.is_resizable
             && !self.state.is_maximized()
             && 0 <= cursor_point.y
@@ -1888,5 +1953,116 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+fn window_aspect_ratio(handle: HWND) -> Option<f32> {
+    let raw = unsafe { GetPropW(handle, PIP_ASPECT_PROP) };
+    if raw.is_invalid() {
+        return None;
+    }
+    let ratio = f32::from_bits(raw.0 as usize as u32);
+    (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+}
+
+fn min_size_for_aspect(ratio: f32) -> Size<Pixels> {
+    const MIN_SHORT: f32 = 144.0;
+    if ratio >= 1.0 {
+        size(px(MIN_SHORT * ratio), px(MIN_SHORT))
+    } else {
+        size(px(MIN_SHORT), px(MIN_SHORT / ratio))
+    }
+}
+
+fn monitor_max_client_size(handle: HWND, bw: i32, bh: i32) -> (i32, i32) {
+    let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        let work = info.rcWork;
+        (
+            (work.right - work.left - bw).max(1),
+            (work.bottom - work.top - bh).max(1),
+        )
+    } else {
+        (3840, 2160)
+    }
+}
+
+fn lock_aspect_rect(
+    rect: &mut RECT,
+    edge: u32,
+    ratio: f32,
+    prev: (f32, f32),
+    border: (i32, i32),
+    min_client: (i32, i32),
+    max_client: (i32, i32),
+) -> bool {
+    let (bw, bh) = border;
+    let cw = (rect.right - rect.left - bw).max(1) as f32;
+    let ch = (rect.bottom - rect.top - bh).max(1) as f32;
+    let (target_cw, _) = match edge {
+        WMSZ_LEFT | WMSZ_RIGHT => (cw, cw / ratio),
+        WMSZ_TOP | WMSZ_BOTTOM => (ch * ratio, ch),
+        WMSZ_TOPLEFT | WMSZ_TOPRIGHT | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => {
+            let dx = ((cw / prev.0.max(1.0)) - 1.0).abs();
+            let dy = ((ch / prev.1.max(1.0)) - 1.0).abs();
+            if dx >= dy {
+                (cw, cw / ratio)
+            } else {
+                (ch * ratio, ch)
+            }
+        }
+        _ => return false,
+    };
+    let min_cw = min_client.0.max(1) as f32;
+    let min_ch = min_client.1.max(1) as f32;
+    let max_cw = max_client.0.max(min_client.0) as f32;
+    let max_ch = max_client.1.max(min_client.1) as f32;
+    let lo_w = min_cw.max(min_ch * ratio);
+    let hi_w = max_cw.min(max_ch * ratio).max(lo_w);
+    let final_cw = target_cw.clamp(lo_w, hi_w);
+    let final_ch = final_cw / ratio;
+    let win_w = final_cw.round() as i32 + bw;
+    let win_h = final_ch.round() as i32 + bh;
+    if matches!(edge, WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT) {
+        rect.left = rect.right - win_w;
+    } else {
+        rect.right = rect.left + win_w;
+    }
+    if matches!(edge, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT) {
+        rect.top = rect.bottom - win_h;
+    } else {
+        rect.bottom = rect.top + win_h;
+    }
+    true
+}
+
+#[cfg(test)]
+mod pip_resize_tests {
+    use super::{RECT, WMSZ_BOTTOM, WMSZ_LEFT, WMSZ_TOPLEFT, lock_aspect_rect};
+
+    #[core::prelude::v1::test]
+    fn locks_all_edges_and_corners_to_video_ratio() {
+        let ratio = 16.0 / 9.0;
+        let mut r = RECT { left: 100, top: 100, right: 420, bottom: 370 };
+        assert!(lock_aspect_rect(&mut r, WMSZ_LEFT, ratio, (480.0, 270.0), (0, 0), (256, 144), (1920, 1080)));
+        assert_eq!((r.right, r.top), (420, 100));
+        assert_eq!((r.right - r.left, r.bottom - r.top), (320, 180));
+
+        let mut r = RECT { left: 100, top: 100, right: 580, bottom: 500 };
+        assert!(lock_aspect_rect(&mut r, WMSZ_BOTTOM, ratio, (480.0, 270.0), (0, 0), (256, 144), (1920, 1080)));
+        assert_eq!((r.left, r.top), (100, 100));
+        assert!(((r.right - r.left) as f32 / (r.bottom - r.top) as f32 - ratio).abs() < 0.02);
+
+        let portrait = 9.0 / 16.0;
+        let mut r = RECT { left: 200, top: 200, right: 380, bottom: 600 };
+        assert!(lock_aspect_rect(&mut r, WMSZ_TOPLEFT, portrait, (270.0, 480.0), (16, 8), (144, 256), (1920, 1080)));
+        assert_eq!((r.right, r.bottom), (380, 600));
+        let cw = (r.right - r.left - 16) as f32;
+        let ch = (r.bottom - r.top - 8) as f32;
+        assert!((cw / ch - portrait).abs() < 0.02);
     }
 }

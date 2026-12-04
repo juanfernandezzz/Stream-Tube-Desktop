@@ -49,6 +49,9 @@ pub(crate) struct DirectXRenderer {
     width: u32,
     height: u32,
 
+    scratch_path_vertices: Vec<PathRasterizationSprite>,
+    scratch_path_sprites: Vec<PathSprite>,
+
     /// Whether we want to skip drwaing due to device lost events.
     ///
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
@@ -193,6 +196,8 @@ impl DirectXRenderer {
             font_info: Self::get_font_info(),
             width: 1,
             height: 1,
+            scratch_path_vertices: Vec::new(),
+            scratch_path_sprites: Vec::new(),
             skip_draws: false,
         })
     }
@@ -632,11 +637,14 @@ impl DirectXRenderer {
             );
         }
 
-        // Collect all vertices and sprites for a single draw call
-        let mut vertices = Vec::new();
+        // Collect all vertices and sprites for a single draw call, reusing the scratch buffer across frames.
+        // Stream Tube patch: reuse path vertex scratch capacity instead of allocating every frame.
+        let total_vertices: usize = paths.iter().map(|p| p.vertices.len()).sum();
+        self.scratch_path_vertices.clear();
+        self.scratch_path_vertices.reserve(total_vertices);
 
         for path in paths {
-            vertices.extend(path.vertices.iter().map(|v| PathRasterizationSprite {
+            self.scratch_path_vertices.extend(path.vertices.iter().map(|v| PathRasterizationSprite {
                 xy_position: v.xy_position,
                 st_position: v.st_position,
                 color: path.color,
@@ -647,13 +655,13 @@ impl DirectXRenderer {
         self.pipelines.path_rasterization_pipeline.update_buffer(
             &devices.device,
             &devices.device_context,
-            &vertices,
+            &self.scratch_path_vertices,
         )?;
 
         self.pipelines.path_rasterization_pipeline.draw(
             &devices.device_context,
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-            vertices.len() as u32,
+            self.scratch_path_vertices.len() as u32,
             1,
         )?;
 
@@ -687,27 +695,27 @@ impl DirectXRenderer {
         // disjoint, so we can copy each path's bounds individually. If this
         // batch combines different draw orders, we perform a single copy
         // for a minimal spanning rect.
-        let sprites = if paths.last().unwrap().order == first_path.order {
-            paths
-                .iter()
-                .map(|path| PathSprite {
-                    bounds: path.clipped_bounds(),
-                })
-                .collect::<Vec<_>>()
+        // Stream Tube patch: reuse path sprite scratch capacity instead of allocating every frame.
+        self.scratch_path_sprites.clear();
+        if paths.last().unwrap().order == first_path.order {
+            self.scratch_path_sprites.reserve(paths.len());
+            self.scratch_path_sprites.extend(paths.iter().map(|path| PathSprite {
+                bounds: path.clipped_bounds(),
+            }));
         } else {
             let mut bounds = first_path.clipped_bounds();
             for path in paths.iter().skip(1) {
                 bounds = bounds.union(&path.clipped_bounds());
             }
-            vec![PathSprite { bounds }]
-        };
+            self.scratch_path_sprites.push(PathSprite { bounds });
+        }
 
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
         self.pipelines.path_sprite_pipeline.update_buffer(
             &devices.device,
             &devices.device_context,
-            &sprites,
+            &self.scratch_path_sprites,
         )?;
 
         // Draw the sprites with the path texture
@@ -715,7 +723,7 @@ impl DirectXRenderer {
             &devices.device_context,
             slice::from_ref(&resources.path_intermediate_srv),
             slice::from_ref(&self.globals.sampler),
-            sprites.len() as u32,
+            self.scratch_path_sprites.len() as u32,
         )
     }
 

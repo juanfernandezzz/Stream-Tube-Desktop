@@ -81,7 +81,7 @@ pub struct Player {
     keyboard_feedback: Option<(KeyboardFeedback, Task<()>)>,
     pub eof: bool,
     pub frame: Option<Arc<RenderImage>>,
-    old_frames: Vec<Arc<RenderImage>>,
+    old_frame: Option<Arc<RenderImage>>,
     pub video_size: (f64, f64),
     pub segments: Vec<Segment>,
     skipped: HashSet<String>,
@@ -236,7 +236,7 @@ impl Player {
             keyboard_feedback: None,
             eof: false,
             frame: None,
-            old_frames: Vec::new(),
+            old_frame: None,
             video_size: (16.0, 9.0),
             segments: Vec::new(),
             skipped: HashSet::new(),
@@ -331,18 +331,22 @@ impl Player {
         }
     }
 
+    fn clear_frames(&mut self, cx: &mut Context<Self>) {
+        if let Some(frame) = self.frame.take() {
+            cx.drop_image(frame, None);
+        }
+        if let Some(old) = self.old_frame.take() {
+            cx.drop_image(old, None);
+        }
+    }
+
     fn update_video_output(&mut self, cx: &mut Context<Self>) {
         let visible = self.video_visible();
         if let Some(mpv) = &self.mpv {
             mpv.set("vid", if visible && !self.audio_only { "auto" } else { "no" });
         }
         if !visible {
-            if let Some(frame) = self.frame.take() {
-                cx.drop_image(frame, None);
-            }
-            for frame in self.old_frames.drain(..) {
-                cx.drop_image(frame, None);
-            }
+            self.clear_frames(cx);
             self.frame_progress = None;
         }
         self.sync_idle(cx);
@@ -538,12 +542,10 @@ impl Player {
                         if let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.data) {
                             let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
                             if let Some(old) = self.frame.replace(img) {
-                                self.old_frames.push(old);
-                            }
-                            // drop textures of frames that are no longer displayed
-                            while self.old_frames.len() > 1 {
-                                let o = self.old_frames.remove(0);
-                                cx.drop_image(o, None);
+                                // drop textures of frames that are no longer displayed
+                                if let Some(prev) = self.old_frame.replace(old) {
+                                    cx.drop_image(prev, None);
+                                }
                             }
                             cx.notify();
                         }
@@ -907,15 +909,15 @@ impl Player {
             self.set_muted_by_sb(false);
             return;
         }
-        let mut prompt = None;
+        let mut prompt_idx = None;
         let mut in_mute = false;
-        for seg in self.segments.clone() {
+        let mut skip_indices: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
+        for (i, seg) in self.segments.iter().enumerate() {
             let action = s.sb_actions.get(&seg.category).map(String::as_str).unwrap_or("off");
             if action == "off" || seg.action == "poi" || seg.action == "full" {
                 continue;
             }
-            let inside = t >= seg.start && t < seg.end - 0.3;
-            if !inside {
+            if !(t >= seg.start && t < seg.end - 0.3) {
                 continue;
             }
             if seg.action == "mute" {
@@ -926,51 +928,53 @@ impl Player {
                 continue;
             }
             match action {
-                "skip" if !self.skipped.contains(&seg.uuid) => {
-                    self.skipped.insert(seg.uuid.clone());
-                    let back_to = seg.start;
-                    self.seek_to(seg.end);
-                    let server = s.sponsorblock_server.clone();
-                    let uuid = seg.uuid.clone();
-                    std::thread::spawn(move || services::sponsor_viewed(&server, &uuid));
-                    if s.sb_notify {
-                        let weak = cx.entity().downgrade();
-                        let mut actions: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)> = vec![(
-                            translate("Unskip").into(),
-                            Arc::new(move |_, cx: &mut App| {
-                                if let Some(p) = weak.upgrade() {
-                                    p.update(cx, |p, _| p.seek_to(back_to));
-                                }
-                            }),
-                        )];
-                        if !s.sb_user_id.is_empty() {
-                            for (label, up) in [("Upvote", true), ("Downvote", false)] {
-                                let (server, uuid, user) = (s.sponsorblock_server.clone(), seg.uuid.clone(), s.sb_user_id.clone());
-                                actions.push((
-                                    translate(label).into(),
-                                    Arc::new(move |_, cx: &mut App| {
-                                        let (server, uuid, user) = (server.clone(), uuid.clone(), user.clone());
-                                        cx.spawn(async move |cx| {
-                                            let res = crate::ui::blocking(move || services::sponsor_vote(&server, &uuid, &user, up)).await;
-                                            let _ = cx.update(|cx| match res {
-                                                Ok(()) => toast(cx, translate("Thanks for voting")),
-                                                Err(e) => toast(cx, tf!("Vote failed: {0}", e)),
-                                            });
-                                        })
-                                        .detach();
-                                    }),
-                                ));
-                            }
-                        }
-                        crate::ui::toast_with_actions(cx, tf!("Skipped {0}", translate(services::sponsor_category_name(&seg.category))), actions);
-                    }
-                }
-                "ask" => prompt = Some(seg.clone()),
+                "skip" if !self.skipped.contains(&seg.uuid) => skip_indices.push(i),
+                "ask" => prompt_idx = Some(i),
                 _ => {}
             }
         }
+        for i in skip_indices {
+            let seg = self.segments[i].clone();
+            self.skipped.insert(seg.uuid.clone());
+            let back_to = seg.start;
+            self.seek_to(seg.end);
+            let server = s.sponsorblock_server.clone();
+            let uuid = seg.uuid.clone();
+            std::thread::spawn(move || services::sponsor_viewed(&server, &uuid));
+            if s.sb_notify {
+                let weak = cx.entity().downgrade();
+                let mut actions: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)> = vec![(
+                    translate("Unskip").into(),
+                    Arc::new(move |_, cx: &mut App| {
+                        if let Some(p) = weak.upgrade() {
+                            p.update(cx, |p, _| p.seek_to(back_to));
+                        }
+                    }),
+                )];
+                if !s.sb_user_id.is_empty() {
+                    for (label, up) in [("Upvote", true), ("Downvote", false)] {
+                        let (server, uuid, user) = (s.sponsorblock_server.clone(), seg.uuid.clone(), s.sb_user_id.clone());
+                        actions.push((
+                            translate(label).into(),
+                            Arc::new(move |_, cx: &mut App| {
+                                let (server, uuid, user) = (server.clone(), uuid.clone(), user.clone());
+                                cx.spawn(async move |cx| {
+                                    let res = crate::ui::blocking(move || services::sponsor_vote(&server, &uuid, &user, up)).await;
+                                    let _ = cx.update(|cx| match res {
+                                        Ok(()) => toast(cx, translate("Thanks for voting")),
+                                        Err(e) => toast(cx, tf!("Vote failed: {0}", e)),
+                                    });
+                                })
+                                .detach();
+                            }),
+                        ));
+                    }
+                }
+                crate::ui::toast_with_actions(cx, tf!("Skipped {0}", translate(services::sponsor_category_name(&seg.category))), actions);
+            }
+        }
         self.set_muted_by_sb(in_mute);
-        self.sb_prompt = prompt;
+        self.sb_prompt = prompt_idx.map(|i| self.segments[i].clone());
     }
 
     fn set_muted_by_sb(&mut self, on: bool) {
@@ -1061,9 +1065,7 @@ impl Player {
         self.auto_crop = Default::default();
         self.channel_id = video.channel_id.clone();
         self.audio_track = None;
-        if let Some(old) = self.frame.take() {
-            cx.drop_image(old, None);
-        }
+        self.clear_frames(cx);
         let _ = mpv.command(&["stop"]);
         store::history_add(&video);
         self.history_report = crate::api::web::PlaybackReport::new(video.id.clone(), serial);
@@ -1525,9 +1527,7 @@ impl Player {
     pub fn set_audio_only(&mut self, on: bool, cx: &mut Context<Self>) {
         self.audio_only = on;
         store::update_settings(|s| s.audio_only = on);
-        if let Some(old) = self.frame.take() {
-            cx.drop_image(old, None);
-        }
+        self.clear_frames(cx);
         let t = self.time;
         self.load_current(Some(t), true, cx);
     }
@@ -1877,9 +1877,7 @@ impl Player {
         self.autoplay_next = None;
         self.played_before.clear();
         self.reset_queue();
-        if let Some(old) = self.frame.take() {
-            cx.drop_image(old, None);
-        }
+        self.clear_frames(cx);
         self.sync_idle(cx);
         cx.notify();
     }
