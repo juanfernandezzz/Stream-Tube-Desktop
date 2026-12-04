@@ -392,13 +392,25 @@ fn fill_avatars(page: &mut Page) {
             handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
         });
         if !found.is_empty() {
-            const MAX_AVATARS: usize = 2000;
+            const MAX_AVATARS: usize = 5000;
             let mut c = cache.lock();
-            // kept across launches, so bounded
+            // kept across launches, so bounded without dropping entries used by this page
             if c.len() + found.len() > MAX_AVATARS {
-                c.retain(|k, v| k.starts_with("id:") && !v.is_empty());
+                let keep: std::collections::HashSet<String> = page
+                    .items
+                    .iter()
+                    .filter_map(|it| match it {
+                        Item::Video(v) => v.channel_id.as_ref().map(|id| format!("id:{id}")).or_else(|| (!v.channel_name.is_empty()).then(|| name_key(&v.channel_name))),
+                        _ => None,
+                    })
+                    .collect();
+                c.retain(|k, v| keep.contains(k) || (k.starts_with("id:") && !v.is_empty()));
                 if c.len() + found.len() > MAX_AVATARS {
-                    c.clear();
+                    let drop_n = (c.len() + found.len()) - MAX_AVATARS;
+                    let drop_keys: Vec<String> = c.keys().filter(|k| !keep.contains(*k)).take(drop_n).cloned().collect();
+                    for k in drop_keys {
+                        c.remove(&k);
+                    }
                 }
             }
             let mut changed = false;

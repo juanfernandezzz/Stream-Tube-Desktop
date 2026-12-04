@@ -49,7 +49,7 @@ fn feed_source() -> &'static str {
 
 /// Bumped when the cached items change shape (a new field, a different reading of a
 /// tile), so a feed cached by an older version is not shown.
-const CACHE_VERSION: i64 = 2;
+const CACHE_VERSION: i64 = 3;
 
 /// The home feed from the last session, shown at once when the app starts while
 /// the new one loads. Kept for three days.

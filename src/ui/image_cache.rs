@@ -32,6 +32,13 @@ enum Slot {
 }
 
 impl Slot {
+    fn is_loading(&self) -> bool {
+        match self {
+            Slot::Gpui(_) => false,
+            Slot::Web { state, .. } => matches!(&*state.borrow(), Own::Loading(_)),
+        }
+    }
+
     fn get(&self) -> Option<LoadResult> {
         match self {
             Slot::Gpui(i) => i.get(),
@@ -180,12 +187,14 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
     )
 }
 
-/// Decoded images above this are freed, least recently shown first.
+/// Decoded images above this are freed after navigation, least recently shown first.
 const BUDGET_BYTES: usize = 48 * 1024 * 1024;
+/// Same-page ceiling for long infinite scroll without navigating.
+const SAME_PAGE_BUDGET: usize = 96 * 1024 * 1024;
 /// Cap total entries (including failed/empty slots) so infinite scroll stays bounded.
-const MAX_ENTRIES: usize = 600;
+const MAX_ENTRIES: usize = 1000;
 /// Never evict images drawn within this many recent load calls (keeps the visible viewport warm).
-const RECENT_TICK_WINDOW: u64 = 128;
+const RECENT_TICK_WINDOW: u64 = 512;
 
 struct Entry {
     item: Slot,
@@ -201,6 +210,7 @@ pub struct LruImageCache {
     gen_: u64,
     tick: u64,
     total_bytes: usize,
+    trim_scheduled: bool,
 }
 
 #[derive(Clone)]
@@ -208,7 +218,7 @@ pub struct Images(pub Entity<LruImageCache>);
 impl Global for Images {}
 
 pub fn init(cx: &mut App) -> Entity<LruImageCache> {
-    let e = cx.new(|_| LruImageCache { items: HashMap::new(), gen_: 0, tick: 0, total_bytes: 0 });
+    let e = cx.new(|_| LruImageCache { items: HashMap::new(), gen_: 0, tick: 0, total_bytes: 0, trim_scheduled: false });
     cx.set_global(Images(e.clone()));
     // STREAMTUBE_IMAGE_STATS=<file>: write what the cache holds every few seconds (diagnostics)
     if let Some(path) = std::env::var_os("STREAMTUBE_IMAGE_STATS") {
@@ -267,8 +277,25 @@ impl ImageCache for LruImageCache {
                 sized = true;
             }
         }
-        if (sized && self.total_bytes > BUDGET_BYTES) || (inserted && self.items.len() > MAX_ENTRIES) {
-            self.trim_with_cutoff(true, cx);
+        if ((sized && self.total_bytes > SAME_PAGE_BUDGET) || (inserted && self.items.len() > MAX_ENTRIES)) && !self.trim_scheduled {
+            self.trim_scheduled = true;
+            if let Some(images) = cx.try_global::<Images>().map(|i| i.0.clone()) {
+                // Defer eviction outside Window::paint so cx.drop_image reaches the active window.
+                cx.spawn(async move |cx| {
+                    let _ = cx.update(|cx| {
+                        let freed = images.update(cx, |c, cx| {
+                            c.trim_scheduled = false;
+                            c.trim_with_cutoff(true, cx)
+                        });
+                        if freed {
+                            crate::ui::app::refresh_all_pages(cx);
+                        }
+                    });
+                })
+                .detach();
+            } else {
+                self.trim_scheduled = false;
+            }
         }
         r
     }
@@ -281,7 +308,8 @@ impl LruImageCache {
     }
 
     fn trim_with_cutoff(&mut self, same_page: bool, cx: &mut App) -> bool {
-        if self.total_bytes <= BUDGET_BYTES && self.items.len() <= MAX_ENTRIES {
+        let byte_limit = if same_page { SAME_PAGE_BUDGET } else { BUDGET_BYTES };
+        if self.total_bytes <= byte_limit && self.items.len() <= MAX_ENTRIES {
             return false;
         }
         let gen_ = self.gen_;
@@ -290,18 +318,19 @@ impl LruImageCache {
             .items
             .iter()
             .filter(|(_, e)| {
-                if same_page {
-                    e.used_gen < gen_ || e.used_tick < min_keep_tick
-                } else {
-                    e.used_gen < gen_ || (self.items.len() > MAX_ENTRIES && e.used_tick < min_keep_tick)
-                }
+                !e.item.is_loading()
+                    && if same_page {
+                        e.used_gen < gen_ || e.used_tick < min_keep_tick
+                    } else {
+                        e.used_gen < gen_ || (self.items.len() > MAX_ENTRIES && e.used_tick < min_keep_tick)
+                    }
             })
             .map(|(k, e)| (e.used_gen, e.used_tick, *k))
             .collect();
         old.sort_unstable();
         let mut freed = false;
         for (_, _, k) in old {
-            if self.total_bytes <= BUDGET_BYTES * 3 / 4 && self.items.len() <= MAX_ENTRIES * 3 / 4 {
+            if self.total_bytes <= byte_limit * 3 / 4 && self.items.len() <= MAX_ENTRIES * 3 / 4 {
                 break;
             }
             if let Some(e) = self.items.remove(&k) {
