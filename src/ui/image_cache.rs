@@ -193,24 +193,24 @@ const BUDGET_BYTES: usize = 48 * 1024 * 1024;
 const SAME_PAGE_BUDGET: usize = 96 * 1024 * 1024;
 /// Cap total entries (including failed/empty slots) so infinite scroll stays bounded.
 const MAX_ENTRIES: usize = 1000;
-/// Never evict images drawn within this many recent load calls (keeps the visible viewport warm).
-const RECENT_TICK_WINDOW: u64 = 512;
+/// Never evict images drawn within this many recent paint frames (protects large pages from flicker).
+const KEEP_RECENT_FRAMES: u64 = 4;
 
 struct Entry {
     item: Slot,
     /// navigation generation in which it was last drawn
     used_gen: u64,
-    /// render counter when it was last drawn (orders entries of the same generation)
-    used_tick: u64,
+    /// paint frame counter when it was last drawn (orders entries of the same generation)
+    used_frame: u64,
     bytes: usize,
 }
 
 pub struct LruImageCache {
     items: HashMap<u64, Entry>,
     gen_: u64,
-    tick: u64,
+    frame: u64,
     total_bytes: usize,
-    trim_scheduled: bool,
+    frame_pending: bool,
 }
 
 #[derive(Clone)]
@@ -218,7 +218,7 @@ pub struct Images(pub Entity<LruImageCache>);
 impl Global for Images {}
 
 pub fn init(cx: &mut App) -> Entity<LruImageCache> {
-    let e = cx.new(|_| LruImageCache { items: HashMap::new(), gen_: 0, tick: 0, total_bytes: 0, trim_scheduled: false });
+    let e = cx.new(|_| LruImageCache { items: HashMap::new(), gen_: 0, frame: 0, total_bytes: 0, frame_pending: false });
     cx.set_global(Images(e.clone()));
     // STREAMTUBE_IMAGE_STATS=<file>: write what the cache holds every few seconds (diagnostics)
     if let Some(path) = std::env::var_os("STREAMTUBE_IMAGE_STATS") {
@@ -260,45 +260,59 @@ fn size_of(img: &Arc<RenderImage>) -> usize {
 
 impl ImageCache for LruImageCache {
     fn load(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        self.tick += 1;
-        let (g, t) = (self.gen_, self.tick);
+        let (g, f) = (self.gen_, self.frame);
         let k = key(resource);
-        let inserted = !self.items.contains_key(&k);
-        let e = self.items.entry(k).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, bytes: 0 });
+        let e = self.items.entry(k).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_frame: f, bytes: 0 });
         e.used_gen = g;
-        e.used_tick = t;
+        e.used_frame = f;
         let r = e.item.use_image(window);
-        let mut sized = false;
         if e.bytes == 0 {
             if let Some(Ok(img)) = &r {
                 let bytes = size_of(img);
                 e.bytes = bytes;
                 self.total_bytes += bytes;
-                sized = true;
             }
         }
-        if ((sized && self.total_bytes > SAME_PAGE_BUDGET) || (inserted && self.items.len() > MAX_ENTRIES)) && !self.trim_scheduled {
-            self.trim_scheduled = true;
+        if !self.frame_pending {
+            self.frame_pending = true;
             if let Some(images) = cx.try_global::<Images>().map(|i| i.0.clone()) {
-                // Defer eviction outside Window::paint so cx.drop_image reaches the active window.
+                // Advance frame once after Window::paint so cx.drop_image reaches the active window
+                // and visible images in large pages are never evicted mid-render.
                 cx.spawn(async move |cx| {
                     let _ = cx.update(|cx| {
-                        let freed = images.update(cx, |c, cx| {
-                            c.trim_scheduled = false;
-                            c.trim_with_cutoff(true, cx)
+                        images.update(cx, |c, cx| {
+                            c.frame_pending = false;
+                            c.frame = c.frame.saturating_add(1);
+                            if c.total_bytes > SAME_PAGE_BUDGET || c.items.len() > MAX_ENTRIES {
+                                c.trim_with_cutoff(true, cx);
+                            }
                         });
-                        if freed {
-                            crate::ui::app::refresh_all_pages(cx);
-                        }
                     });
                 })
                 .detach();
             } else {
-                self.trim_scheduled = false;
+                self.frame_pending = false;
             }
         }
         r
     }
+}
+
+fn eviction_order(
+    entries: impl Iterator<Item = (u64, u64, u64, bool)>,
+    gen_: u64,
+    frame: u64,
+    same_page: bool,
+) -> Vec<(u64, u64, u64)> {
+    let min_keep_frame = frame.saturating_sub(KEEP_RECENT_FRAMES);
+    let mut old: Vec<(u64, u64, u64)> = entries
+        .filter(|&(_, used_gen, used_frame, loading)| {
+            !loading && used_frame < min_keep_frame && (same_page || used_gen < gen_)
+        })
+        .map(|(k, used_gen, used_frame, _)| (used_gen, used_frame, k))
+        .collect();
+    old.sort_unstable();
+    old
 }
 
 impl LruImageCache {
@@ -312,22 +326,12 @@ impl LruImageCache {
         if self.total_bytes <= byte_limit && self.items.len() <= MAX_ENTRIES {
             return false;
         }
-        let gen_ = self.gen_;
-        let min_keep_tick = self.tick.saturating_sub(RECENT_TICK_WINDOW);
-        let mut old: Vec<(u64, u64, u64)> = self
-            .items
-            .iter()
-            .filter(|(_, e)| {
-                !e.item.is_loading()
-                    && if same_page {
-                        e.used_gen < gen_ || e.used_tick < min_keep_tick
-                    } else {
-                        e.used_gen < gen_ || (self.items.len() > MAX_ENTRIES && e.used_tick < min_keep_tick)
-                    }
-            })
-            .map(|(k, e)| (e.used_gen, e.used_tick, *k))
-            .collect();
-        old.sort_unstable();
+        let old = eviction_order(
+            self.items.iter().map(|(&k, e)| (k, e.used_gen, e.used_frame, e.item.is_loading())),
+            self.gen_,
+            self.frame,
+            same_page,
+        );
         let mut freed = false;
         for (_, _, k) in old {
             if self.total_bytes <= byte_limit * 3 / 4 && self.items.len() <= MAX_ENTRIES * 3 / 4 {
@@ -361,4 +365,29 @@ pub fn on_navigate(cx: &mut App) {
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KEEP_RECENT_FRAMES, eviction_order};
+
+    #[test]
+    fn recent_paint_frames_and_loading_entries_are_never_evicted() {
+        let frame = 20;
+        let current_gen = 3;
+        // 1500 entries painted on the active frame + 2 older stale items + 1 loading stale item
+        let mut entries: Vec<(u64, u64, u64, bool)> = (0..1500)
+            .map(|i| (i, current_gen, frame, false))
+            .collect();
+        entries.push((9001, current_gen, 2, false));
+        entries.push((9002, current_gen - 1, 5, false));
+        entries.push((9003, current_gen - 1, 1, true));
+
+        let same_page = eviction_order(entries.iter().copied(), current_gen, frame, true);
+        assert_eq!(same_page, vec![(current_gen - 1, 5, 9002), (current_gen, 2, 9001)]);
+        assert!(frame.saturating_sub(KEEP_RECENT_FRAMES) > 5);
+
+        let nav_trim = eviction_order(entries.iter().copied(), current_gen, frame, false);
+        assert_eq!(nav_trim, vec![(current_gen - 1, 5, 9002)]);
+    }
 }

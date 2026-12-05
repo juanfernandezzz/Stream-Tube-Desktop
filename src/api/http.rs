@@ -248,6 +248,21 @@ pub fn get_text(url: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&get_bytes(url, &[])?).into_owned())
 }
 
+pub fn redirect_location(url: &str) -> Result<Option<String>> {
+    let resp = agent()
+        .get(url)
+        .config()
+        .max_redirects(0)
+        .build()
+        .call()
+        .with_context(|| format!("GET {url}"))?;
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        return Err(anyhow!("HTTP {status} for {url}"));
+    }
+    Ok(resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string))
+}
+
 /// Playback tracking URLs carry account data. Do not forward their headers to
 /// redirects, and keep the reporter's network wait bounded.
 pub(super) fn tracking_status(url: &str, headers: &[(&str, &str)]) -> std::result::Result<u16, ureq::Error> {

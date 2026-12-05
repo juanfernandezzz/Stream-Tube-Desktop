@@ -474,15 +474,21 @@ mod feed_selection_tests {
 
 pub struct ChannelsPage {
     filter: Entity<InputState>,
-    scroll: ScrollHandle,
+    scroll: ListState,
     profile: Option<i64>,
+    last_filter: (String, Option<i64>),
 }
 
 impl ChannelsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter channels")));
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
-        Self { filter, scroll: ScrollHandle::new(), profile: None }
+        Self {
+            filter,
+            scroll: ListState::new(0, ListAlignment::Top, px(68.)),
+            profile: None,
+            last_filter: (String::new(), None),
+        }
     }
 }
 
@@ -491,7 +497,13 @@ impl Render for ChannelsPage {
         localize_placeholder(&self.filter, "Filter channels", window, cx);
         let p = pal(cx);
         let q = self.filter.read(cx).value().to_lowercase();
-        let subs: Vec<store::Subscription> = store::subscriptions().into_iter().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q)).collect();
+        let all_subs = store::subscriptions();
+        let total_subs = all_subs.len();
+        let subs: Arc<[store::Subscription]> = all_subs
+            .into_iter()
+            .filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q))
+            .collect::<Vec<_>>()
+            .into();
         let profiles = store::profiles();
         let cur_profile = self.profile.and_then(|id| profiles.iter().find(|p| p.id == id).cloned());
         let mut pbar = div().flex().items_center().gap_2().flex_wrap().child(chip("mp-none", t("All"), self.profile.is_none(), cx).on_click(cx.listener(|t, _, _, cx| {
@@ -531,15 +543,63 @@ impl Render for ChannelsPage {
                     let _ = t;
                 })))
             });
-        let mut list = div().flex().flex_col().gap_1();
-        for s in &subs {
-            let cid = s.channel_id.clone();
-            let cid2 = s.channel_id.clone();
-            let name = s.name.clone();
-            let in_profile = cur_profile.as_ref().map(|pr| pr.channels.contains(&s.channel_id));
-            let pid = self.profile;
-            list = list.child(
+
+        let count = subs.len();
+        let filter_key = (q.clone(), self.profile);
+        if self.last_filter != filter_key {
+            self.last_filter = filter_key;
+            self.scroll.reset(count);
+        } else {
+            let old = self.scroll.item_count();
+            if old != count {
+                let shared = old.min(count);
+                self.scroll.splice(shared..old, count - shared);
+            }
+        }
+
+        let header = div()
+            .flex_none()
+            .flex()
+            .justify_center()
+            .w_full()
+            .px_6()
+            .pt_6()
+            .pb_4()
+            .child(
                 div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .w(px(900.))
+                    .max_w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(section_title(tf!("Subscriptions ({0})", total_subs), cx))
+                            .child(div().w(px(260.)).px_3().py_1().rounded_full().border_1().border_color(p.border).child(Input::new(&self.filter).appearance(false).cleanable(true))),
+                    )
+                    .child(pbar),
+            );
+
+        let body = if count == 0 {
+            div()
+                .flex()
+                .justify_center()
+                .px_6()
+                .child(div().w(px(900.)).max_w_full().child(empty_state("users", if q.is_empty() { "No subscriptions yet" } else { "No matches" }, "", cx)))
+                .into_any_element()
+        } else {
+            let pid = self.profile;
+            let subs = subs.clone();
+            list(self.scroll.clone(), move |index, _, cx| {
+                let s = &subs[index];
+                let cid = s.channel_id.clone();
+                let cid2 = s.channel_id.clone();
+                let name = s.name.clone();
+                let in_profile = cur_profile.as_ref().map(|pr| pr.channels.contains(&s.channel_id));
+                let row = div()
                     .flex()
                     .items_center()
                     .gap_4()
@@ -552,6 +612,7 @@ impl Render for ChannelsPage {
                         div()
                             .id(SharedString::from(format!("mc-{}", s.channel_id)))
                             .flex_1()
+                            .min_w_0()
                             .text_base()
                             .text_color(p.text)
                             .cursor_pointer()
@@ -588,27 +649,21 @@ impl Render for ChannelsPage {
                             }));
                             open_menu(ev.position(), items, window, cx);
                         }),
-                    ),
-            );
-        }
-        page_scroll("chans-scroll", &self.scroll).child(
-            div().flex().justify_center().px_6().pt_6().pb_24().child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .w(px(900.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(section_title(tf!("Subscriptions ({0})", store::subscriptions().len()), cx))
-                            .child(div().w(px(260.)).px_3().py_1().rounded_full().border_1().border_color(p.border).child(Input::new(&self.filter).appearance(false).cleanable(true))),
-                    )
-                    .child(pbar)
-                    .child(list),
-            ),
-        )
+                    );
+                div().flex().justify_center().child(div().w(px(900.)).max_w_full().pb_1().child(row)).into_any_element()
+            })
+            .absolute()
+            .inset_0()
+            .px_6()
+            .pb_24()
+            .into_any_element()
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(div().relative().min_h_0().flex_1().child(scroll_viewport("chans-scroll", &self.scroll, body, window, cx)))
     }
 }

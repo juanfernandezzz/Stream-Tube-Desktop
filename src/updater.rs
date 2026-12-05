@@ -133,28 +133,69 @@ pub(crate) fn file_sha256(path: &std::path::Path) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The newest published release, if it is newer than this build.
-pub fn check() -> Result<Option<Release>> {
-    let v = http::get_json(&format!("https://api.github.com/repos/{REPO}/releases?per_page=15"))?;
-    let list = v.as_array().ok_or_else(|| anyhow!("unexpected reply from GitHub"))?;
-    let newest = list
-        .iter()
-        .filter(|r| !r.get("draft").and_then(Value::as_bool).unwrap_or(false))
-        .filter_map(|r| Some((r.get("tag_name")?.as_str()?.to_string(), r)))
-        .max_by(|a, b| parse_version(&a.0).cmp(&parse_version(&b.0)));
-    let Some((tag, r)) = newest else { return Ok(None) };
-    if !is_newer(&tag, current_version()) {
-        return Ok(None);
+fn is_rate_limit_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("HTTP 403") || msg.contains("HTTP 429")
+}
+
+fn latest_tag_from_location(location: &str) -> Option<String> {
+    let (_, rest) = location.rsplit_once("/releases/tag/")?;
+    let tag = rest.split(['?', '#']).next().unwrap_or(rest).trim_end_matches('/');
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+/// The newest published release, if it is newer than this build, plus whether it
+/// fell back to the web release redirect after a GitHub API rate limit (403/429).
+fn check() -> Result<(Option<Release>, bool)> {
+    match http::get_json(&format!("https://api.github.com/repos/{REPO}/releases?per_page=15")) {
+        Ok(v) => {
+            let list = v.as_array().ok_or_else(|| anyhow!("unexpected reply from GitHub"))?;
+            let newest = list
+                .iter()
+                .filter(|r| !r.get("draft").and_then(Value::as_bool).unwrap_or(false))
+                .filter_map(|r| Some((r.get("tag_name")?.as_str()?.to_string(), r)))
+                .max_by(|a, b| parse_version(&a.0).cmp(&parse_version(&b.0)));
+            let Some((tag, r)) = newest else { return Ok((None, false)) };
+            if !is_newer(&tag, current_version()) {
+                return Ok((None, false));
+            }
+            let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+            Ok((
+                Some(Release {
+                    name: Some(s("name")).filter(|n| !n.is_empty()).unwrap_or_else(|| tag.clone()),
+                    tag,
+                    notes: s("body"),
+                    page: s("html_url"),
+                    prerelease: r.get("prerelease").and_then(Value::as_bool).unwrap_or(false),
+                    asset: r.get("assets").and_then(Value::as_array).and_then(|a| pick_asset(a)),
+                }),
+                false,
+            ))
+        }
+        Err(err) if is_rate_limit_error(&err) => {
+            let loc = http::redirect_location(&format!("https://github.com/{REPO}/releases/latest"))
+                .ok()
+                .flatten();
+            let Some(tag) = loc.as_deref().and_then(latest_tag_from_location) else {
+                return Err(err);
+            };
+            if !is_newer(&tag, current_version()) {
+                return Ok((None, false));
+            }
+            Ok((
+                Some(Release {
+                    name: format!("Stream Tube {}", tag.trim_start_matches(['v', 'V'])),
+                    page: format!("https://github.com/{REPO}/releases/tag/{tag}"),
+                    prerelease: tag.contains('-'),
+                    tag,
+                    notes: String::new(),
+                    asset: None,
+                }),
+                true,
+            ))
+        }
+        Err(err) => Err(err),
     }
-    let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-    Ok(Some(Release {
-        name: Some(s("name")).filter(|n| !n.is_empty()).unwrap_or_else(|| tag.clone()),
-        tag,
-        notes: s("body"),
-        page: s("html_url"),
-        prerelease: r.get("prerelease").and_then(Value::as_bool).unwrap_or(false),
-        asset: r.get("assets").and_then(Value::as_array).and_then(|a| pick_asset(a)),
-    }))
 }
 
 fn set_status(st: Status, cx: &mut App) {
@@ -173,17 +214,21 @@ pub fn check_now(manual: bool, cx: &mut App) {
         let res = blocking(check).await;
         BUSY.store(false, Ordering::SeqCst);
         let _ = cx.update(|cx| match res {
-            Ok(Some(rel)) => {
+            Ok((Some(rel), from_rate_limit)) => {
                 let skipped = store::kv_get("update_skip").as_deref() == Some(rel.tag.as_str());
                 set_status(Status::Available(rel.clone()), cx);
-                if manual || !skipped {
+                if manual && from_rate_limit {
+                    // API gave 403/429 while a newer release exists: send the user to the release page.
+                    let _ = open::that(&rel.page);
+                    show_dialog(cx);
+                } else if manual || !skipped {
                     show_dialog(cx);
                     if can_auto_install(&rel) {
                         install(cx);
                     }
                 }
             }
-            Ok(None) => {
+            Ok((None, _)) => {
                 set_status(Status::UpToDate, cx);
                 if manual {
                     toast(cx, tf!("Stream Tube {0} is the latest version", current_version()));
@@ -435,5 +480,53 @@ mod tests {
         let without_asset = super::Release { asset: None, ..with_asset.clone() };
         assert_eq!(super::can_auto_install(&with_asset), cfg!(windows));
         assert!(!super::can_auto_install(&without_asset));
+    }
+
+    #[test]
+    fn extracts_release_tag_from_redirect_location_and_detects_rate_limits() {
+        assert_eq!(
+            super::latest_tag_from_location("https://github.com/juanfernandezzz/Stream-Tube-Desktop/releases/tag/v1.0.6").as_deref(),
+            Some("v1.0.6")
+        );
+        assert_eq!(
+            super::latest_tag_from_location("/juanfernandezzz/Stream-Tube-Desktop/releases/tag/v1.0.7?foo=1#top").as_deref(),
+            Some("v1.0.7")
+        );
+        assert_eq!(
+            super::latest_tag_from_location("https://github.com/juanfernandezzz/Stream-Tube-Desktop/releases"),
+            None
+        );
+
+        assert!(super::is_rate_limit_error(&anyhow::anyhow!("HTTP 403 for https://api.github.com/repos/x/releases")));
+        assert!(super::is_rate_limit_error(&anyhow::anyhow!("HTTP 429 for https://api.github.com/repos/x/releases")));
+        assert!(!super::is_rate_limit_error(&anyhow::anyhow!("HTTP 404 for https://api.github.com/repos/x/releases")));
+    }
+
+    #[test]
+    fn redirect_location_reads_location_without_following() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let url = format!("http://{}/releases/latest", redirect.local_addr().unwrap());
+        let expected = format!("http://{target_addr}/releases/tag/v1.0.7");
+        let expected_reply = expected.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = redirect.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(stream, "HTTP/1.1 302 Found\r\nLocation: {expected_reply}\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+
+        let loc = crate::api::http::redirect_location(&url).unwrap();
+        server.join().unwrap();
+        assert_eq!(loc.as_deref(), Some(expected.as_str()));
+        assert_eq!(target.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 }
