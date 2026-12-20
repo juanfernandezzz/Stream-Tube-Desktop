@@ -1258,7 +1258,8 @@ impl SettingsPage {
             .child(row("yt-dlp", self.ytdlp_version.as_deref().unwrap_or("not installed"), div(), cx))
             .child({
                 use crate::updater::Status;
-                let status = cx.default_global::<crate::updater::Updates>().status.clone();
+                // read, not `default_global` (that counts as a change and redrew every frame)
+                let status = cx.try_global::<crate::updater::Updates>().map(|u| u.status.clone()).unwrap_or(Status::Idle);
                 let text = match &status {
                     Status::Idle => t("Pre-releases included").to_string(),
                     Status::Checking => t("Checking…").to_string(),

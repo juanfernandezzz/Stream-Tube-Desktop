@@ -340,16 +340,26 @@ fn avatar_cache() -> &'static parking_lot::Mutex<std::collections::HashMap<Strin
     })
 }
 
-/// Keys in the avatar cache: "id:<channel id>" -> avatar url and
-/// "name:<lowercase name>" -> "<channel id>|<avatar url>".
+/// Keys in the avatar cache: "id:<channel id>" -> avatar url,
+/// "vid:<video id>" -> "<channel id>|<avatar url>" (for TV tiles lacking a channel id,
+/// including collaborations), and "name:<lowercase name>" -> "<channel id>|<avatar url>".
 fn name_key(n: &str) -> String {
     format!("name:{}", n.trim().to_lowercase())
 }
 
+fn is_collab_name(n: &str) -> bool {
+    let low = n.to_lowercase();
+    low.contains(" and ") || low.contains(" y ")
+}
+
+fn cached_non_empty<'a>(c: &'a std::collections::HashMap<String, String>, key: &str) -> Option<&'a str> {
+    c.get(key).map(String::as_str).filter(|v| !v.is_empty())
+}
+
 fn fill_avatars(page: &mut Page) {
     let cache = avatar_cache();
-    // what still needs a lookup: by id when we have one, otherwise by name
-    let (by_id, by_name): (Vec<String>, Vec<String>) = {
+    // what still needs a lookup: by channel id when present, otherwise by video id
+    let (by_id, by_video): (Vec<String>, Vec<(String, String)>) = {
         let mut c = cache.lock();
         for s in crate::store::subscriptions() {
             if let Some(a) = s.avatar {
@@ -357,36 +367,54 @@ fn fill_avatars(page: &mut Page) {
                 c.entry(name_key(&s.name)).or_insert(format!("{}|{a}", s.channel_id));
             }
         }
-        let (mut by_id, mut by_name) = (Vec::new(), Vec::new());
+        let (mut by_id, mut by_video) = (Vec::new(), Vec::new());
         for it in &page.items {
             let Item::Video(v) = it else { continue };
             match (&v.channel_id, &v.channel_avatar) {
-                (Some(id), Some(a)) => {
+                (Some(id), Some(a)) if !a.is_empty() => {
                     c.entry(format!("id:{id}")).or_insert_with(|| a.clone());
                 }
-                (Some(id), None) if !c.contains_key(&format!("id:{id}")) && !by_id.contains(id) => by_id.push(id.clone()),
-                (None, _) if !v.channel_name.is_empty() && !c.contains_key(&name_key(&v.channel_name)) && !by_name.contains(&v.channel_name) => {
-                    by_name.push(v.channel_name.clone())
+                (Some(id), None) if cached_non_empty(&c, &format!("id:{id}")).is_none() && !by_id.contains(id) => by_id.push(id.clone()),
+                (None, None) if !v.id.is_empty() => {
+                    let has_vid = cached_non_empty(&c, &format!("vid:{}", v.id)).is_some();
+                    let has_name = !v.channel_name.is_empty()
+                        && !is_collab_name(&v.channel_name)
+                        && cached_non_empty(&c, &name_key(&v.channel_name)).and_then(|e| e.split_once('|')).is_some_and(|(_, a)| !a.is_empty());
+                    if !has_vid && !has_name && !by_video.iter().any(|(id, _)| id == &v.id) {
+                        by_video.push((v.id.clone(), v.channel_name.clone()));
+                    }
                 }
                 _ => {}
             }
         }
-        (by_id, by_name)
+        (by_id, by_video)
     };
-    if !by_id.is_empty() || !by_name.is_empty() {
+    if !by_id.is_empty() || !by_video.is_empty() {
         let found: Vec<(String, String)> = std::thread::scope(|s| {
             let mut handles = Vec::new();
             for id in &by_id {
                 handles.push(s.spawn(move || {
-                    crate::api::innertube::channel_avatar(id).ok().flatten().map(|a| vec![(format!("id:{id}"), a)]).unwrap_or_default()
+                    crate::api::innertube::channel_avatar(id).ok().flatten().filter(|a| !a.is_empty()).map(|a| vec![(format!("id:{id}"), a)]).unwrap_or_default()
                 }));
             }
-            for name in &by_name {
-                handles.push(s.spawn(move || match crate::api::innertube::channel_by_name(name) {
-                    Ok(Some((id, Some(a)))) => vec![(name_key(name), format!("{id}|{a}")), (format!("id:{id}"), a)],
-                    // remember misses too, so the same name isn't searched on every load
-                    Ok(_) => vec![(name_key(name), String::new())],
-                    Err(_) => vec![],
+            for (vid, name) in &by_video {
+                handles.push(s.spawn(move || {
+                    let Ok((cid, avatar)) = crate::api::innertube::video_owner_avatar(vid) else {
+                        return vec![];
+                    };
+                    let Some(a) = avatar.filter(|a| !a.is_empty()) else {
+                        return vec![];
+                    };
+                    let mut out = vec![(format!("vid:{vid}"), format!("{}|{a}", cid.as_deref().unwrap_or("")))];
+                    if let Some(id) = cid {
+                        out.push((format!("id:{id}"), a.clone()));
+                        if !name.is_empty() && !is_collab_name(name) {
+                            out.push((name_key(name), format!("{id}|{a}")));
+                        }
+                    } else if !name.is_empty() && !is_collab_name(name) {
+                        out.push((name_key(name), format!("|{a}")));
+                    }
+                    out
                 }));
             }
             handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
@@ -394,17 +422,22 @@ fn fill_avatars(page: &mut Page) {
         if !found.is_empty() {
             const MAX_AVATARS: usize = 5000;
             let mut c = cache.lock();
-            // kept across launches, so bounded without dropping entries used by this page
+            // drop legacy empty poison entries and keep entries used by this page
             if c.len() + found.len() > MAX_AVATARS {
-                let keep: std::collections::HashSet<String> = page
-                    .items
-                    .iter()
-                    .filter_map(|it| match it {
-                        Item::Video(v) => v.channel_id.as_ref().map(|id| format!("id:{id}")).or_else(|| (!v.channel_name.is_empty()).then(|| name_key(&v.channel_name))),
-                        _ => None,
-                    })
-                    .collect();
-                c.retain(|k, v| keep.contains(k) || (k.starts_with("id:") && !v.is_empty()));
+                let mut keep = std::collections::HashSet::new();
+                for it in &page.items {
+                    if let Item::Video(v) = it {
+                        if let Some(id) = &v.channel_id {
+                            keep.insert(format!("id:{id}"));
+                        } else {
+                            keep.insert(format!("vid:{}", v.id));
+                            if !v.channel_name.is_empty() && !is_collab_name(&v.channel_name) {
+                                keep.insert(name_key(&v.channel_name));
+                            }
+                        }
+                    }
+                }
+                c.retain(|k, v| !v.is_empty() && (keep.contains(k) || k.starts_with("id:")));
                 if c.len() + found.len() > MAX_AVATARS {
                     let drop_n = (c.len() + found.len()) - MAX_AVATARS;
                     let drop_keys: Vec<String> = c.keys().filter(|k| !keep.contains(*k)).take(drop_n).cloned().collect();
@@ -415,7 +448,7 @@ fn fill_avatars(page: &mut Page) {
             }
             let mut changed = false;
             for (k, v) in found {
-                if c.get(&k) != Some(&v) {
+                if !v.is_empty() && c.get(&k) != Some(&v) {
                     c.insert(k, v);
                     changed = true;
                 }
@@ -430,14 +463,23 @@ fn fill_avatars(page: &mut Page) {
     let c = cache.lock();
     for it in page.items.iter_mut() {
         let Item::Video(v) = it else { continue };
-        if v.channel_avatar.is_some() {
+        if v.channel_avatar.as_deref().is_some_and(|a| !a.is_empty()) {
             continue;
         }
         if let Some(id) = &v.channel_id {
-            v.channel_avatar = c.get(&format!("id:{id}")).cloned();
-        } else if let Some((id, a)) = c.get(&name_key(&v.channel_name)).and_then(|e| e.split_once('|')) {
-            v.channel_id = Some(id.to_string());
+            v.channel_avatar = cached_non_empty(&c, &format!("id:{id}")).map(str::to_string);
+        } else if let Some((id, a)) = cached_non_empty(&c, &format!("vid:{}", v.id)).and_then(|e| e.split_once('|')).filter(|(_, a)| !a.is_empty()) {
+            if !id.is_empty() {
+                v.channel_id = Some(id.to_string());
+            }
             v.channel_avatar = Some(a.to_string());
+        } else if !is_collab_name(&v.channel_name) {
+            if let Some((id, a)) = cached_non_empty(&c, &name_key(&v.channel_name)).and_then(|e| e.split_once('|')).filter(|(_, a)| !a.is_empty()) {
+                if !id.is_empty() {
+                    v.channel_id = Some(id.to_string());
+                }
+                v.channel_avatar = Some(a.to_string());
+            }
         }
     }
 }
@@ -882,5 +924,29 @@ mod account_switch_tests {
         let (remove, record) = plan_account_switch(None, "@me", &ids(&["UCa"]));
         assert!(remove.is_empty());
         assert_eq!(record.channels, ids(&["UCa"]));
+    }
+}
+
+#[cfg(test)]
+mod avatar_cache_tests {
+    use super::{cached_non_empty, is_collab_name};
+    use std::collections::HashMap;
+
+    #[test]
+    fn collab_names_are_excluded_from_shared_name_cache() {
+        assert!(is_collab_name("mrnigelng and Jamie Oliver"));
+        assert!(is_collab_name("VICE Sports and 2 more"));
+        assert!(is_collab_name("Canal A y Canal B"));
+        assert!(!is_collab_name("Ab's Channel"));
+        assert!(!is_collab_name("Andrew"));
+    }
+
+    #[test]
+    fn empty_poison_entries_are_ignored() {
+        let mut cache = HashMap::new();
+        cache.insert("name:ab's channel".to_string(), String::new());
+        cache.insert("vid:YEzsS22g8Xk".to_string(), "UC123|https://yt3.ggpht.com/a".to_string());
+        assert_eq!(cached_non_empty(&cache, "name:ab's channel"), None);
+        assert_eq!(cached_non_empty(&cache, "vid:YEzsS22g8Xk"), Some("UC123|https://yt3.ggpht.com/a"));
     }
 }

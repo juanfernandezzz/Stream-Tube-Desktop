@@ -20,5 +20,7 @@ Windows with an explicit display are created on that display to keep restore siz
 
 Resizable `WindowKind::PopUp` windows (PiP) use `WS_THICKFRAME`, hit-test all four edges and corners, and lock `WM_SIZING` / `WM_GETMINMAXINFO` to `StreamTube::PipAspectRatio` when set.
 
+The DirectX atlas keeps one emptied image texture as a spare instead of releasing it, so a playing video (a new image every frame) reuses two textures instead of creating and releasing one per frame.
+
 Every change is marked with "Stream Tube patch". Drop this folder and the
 `[patch.crates-io]` entry in `Cargo.toml` once upstream handles bidi text and touchscreen scrolling.

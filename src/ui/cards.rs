@@ -63,7 +63,13 @@ fn branded_with(v: &VideoItem, s: &store::Settings, cx: &mut App) -> (String, St
                     blocking(move || crate::api::services::dearrow_branding(&id2)).await;
                     // cached now; dropping the mark lets it be looked up again if the cache is trimmed
                     pending().lock().remove(&id);
-                    let _ = cx.update(|cx| cx.refresh_windows());
+                    // redraw once for answers arriving together instead of once per card
+                    static REDRAW_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !REDRAW_PENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                        REDRAW_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let _ = cx.update(|cx| cx.refresh_windows());
+                    }
                 })
                 .detach();
             }
@@ -140,7 +146,16 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
         // sddefault/hqdefault) wins over the size, the image ends up taller than
         // the card and shows top-aligned with the bottom cut off
         // overflow_hidden clips to a rectangle, so the image rounds its own corners
-        .child(img(SharedString::from(url)).size_full().rounded(radius).aspect_ratio(w / h).object_fit(ObjectFit::Cover))
+        .child({
+            let image = img(SharedString::from(url.clone())).size_full().rounded(radius).aspect_ratio(w / h).object_fit(ObjectFit::Cover);
+            // a DeArrow frame the thumbnail service can't give falls back to YouTube's (#585)
+            if url != v.thumbnail && !v.thumbnail.is_empty() {
+                let original = SharedString::from(v.thumbnail.clone());
+                image.with_fallback(move || img(original.clone()).size_full().rounded(radius).aspect_ratio(w / h).object_fit(ObjectFit::Cover).into_any_element())
+            } else {
+                image
+            }
+        })
         .child(crate::player::preview::slot_marker(&v.id, cx))
         .children(badge(v, cx))
         .when_some(progress.filter(|p| *p > 0.01), |d, pr| {
@@ -798,7 +813,7 @@ pub fn subscribe_button(id: SharedString, c: &ChannelItem, subscribed: bool, cx:
         .cursor_pointer()
         .text_sm()
         .font_weight(FontWeight::MEDIUM)
-        .when(subscribed, |d| d.bg(p.chip).text_color(p.text).hover(move |s| s.bg(p.hover)).child(icon("bell").size_4()).child(t("Subscribed")))
+        .when(subscribed, |d| d.bg(p.chip).text_color(p.text).hover(move |s| s.bg(p.hover)).child(icon("bell").size_4().text_color(p.text)).child(t("Subscribed")))
         .when(!subscribed, |d| d.bg(p.chip_active_bg).text_color(p.chip_active_fg).child(t("Subscribe")))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, _, cx| {

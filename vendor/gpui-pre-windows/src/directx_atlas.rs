@@ -21,6 +21,9 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    /// Stream Tube patch: an emptied polychrome texture kept for the next image
+    /// instead of released (see `remove`).
+    spare_polychrome: Option<usize>,
 }
 
 struct DirectXAtlasTexture {
@@ -40,6 +43,7 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            spare_polychrome: None,
         })))
     }
 
@@ -68,6 +72,7 @@ impl DirectXAtlas {
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            textures.spare_polychrome = None;
         });
     }
 }
@@ -107,6 +112,7 @@ impl AtlasBackend for DirectXAtlasTextures {
 
     fn remove(&mut self, tile: AtlasTile) {
         let id = tile.texture_id;
+        let index = id.index as usize;
 
         let textures = match id.kind {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -114,17 +120,31 @@ impl AtlasBackend for DirectXAtlasTextures {
             AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
         };
 
-        let Some(texture_slot) = textures.textures.get_mut(id.index as usize) else {
+        let Some(texture_slot) = textures.textures.get_mut(index) else {
             return;
         };
 
-        if let Some(mut texture) = texture_slot.take() {
-            texture.allocator.deallocate(tile.tile_id.into());
-            texture.decrement_ref_count();
-            if texture.is_unreferenced() {
-                textures.free_list.push(texture.id.index as usize);
-            } else {
-                *texture_slot = Some(texture);
+        let Some(mut texture) = texture_slot.take() else { return };
+        texture.allocator.deallocate(tile.tile_id.into());
+        texture.decrement_ref_count();
+        if !texture.is_unreferenced() {
+            *texture_slot = Some(texture);
+            return;
+        }
+        if id.kind != AtlasTextureKind::Polychrome {
+            textures.free_list.push(index);
+            return;
+        }
+        // Stream Tube patch: keep one emptied polychrome texture as a spare so video
+        // frames reuse textures instead of creating and releasing one per frame.
+        *texture_slot = Some(texture);
+        if let Some(previous) = self.spare_polychrome.replace(index).filter(|p| *p != index) {
+            let list = &mut self.polychrome_textures;
+            if let Some(slot) = list.textures.get_mut(previous) {
+                if slot.as_mut().is_some_and(|t| t.is_unreferenced()) {
+                    *slot = None;
+                    list.free_list.push(previous);
+                }
             }
         }
     }

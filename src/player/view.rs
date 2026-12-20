@@ -359,6 +359,23 @@ impl Render for PlayerView {
                             } else {
                                 bounds
                             };
+                            // Snap to whole device pixels and inset 1px so mpv padding doesn't flicker on PiP edges.
+                            let s = window.scale_factor();
+                            let snap = |b: Bounds<Pixels>| {
+                                let x0 = (f32::from(b.origin.x) * s).round() / s;
+                                let y0 = (f32::from(b.origin.y) * s).round() / s;
+                                let x1 = ((f32::from(b.origin.x) + f32::from(b.size.width)) * s).round() / s;
+                                let y1 = ((f32::from(b.origin.y) + f32::from(b.size.height)) * s).round() / s;
+                                Bounds::new(point(px(x0), px(y0)), size(px((x1 - x0).max(0.0)), px((y1 - y0).max(0.0))))
+                            };
+                            let image = snap(image);
+                            let inset = 1.0 / s;
+                            let (px_, py_, pw_, ph_) = region.in_frame(layout);
+                            let picture_area = Bounds::new(
+                                bounds.origin + point(px(px_ + inset), px(py_ + inset)),
+                                size(px((pw_ - 2.0 * inset).max(0.0)), px((ph_ - 2.0 * inset).max(0.0))),
+                            );
+                            let clip = snap(clip.intersect(&picture_area));
                             let _ = window.paint_image(clip, image, corners, f, 0, false);
                         }
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
@@ -412,6 +429,51 @@ impl Render for PlayerView {
             .overflow_hidden()
             .when(mini, |d| d.rounded_t(radius))
             .when(round_all, |d| d.rounded_xl())
+            // mouse wheel adjusts volume in mini player and PiP
+            .when(mini || self.pip, |d| {
+                d.on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                    std::thread_local! { static ACC: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) }; }
+                    let delta = ACC.with(|cell| match ev.delta {
+                        ScrollDelta::Lines(pt) => {
+                            cell.set(0.0);
+                            (pt.y != 0.0).then_some(if pt.y > 0.0 { 5.0 } else { -5.0 })
+                        }
+                        ScrollDelta::Pixels(pt) => {
+                            let y: f32 = pt.y.into();
+                            if y == 0.0 {
+                                return None;
+                            }
+                            let sum = cell.get() + y;
+                            if sum.abs() >= 12.0 {
+                                cell.set(0.0);
+                                Some(if sum > 0.0 { 5.0 } else { -5.0 })
+                            } else {
+                                cell.set(sum);
+                                None
+                            }
+                        }
+                    });
+                    let vertical = match ev.delta {
+                        ScrollDelta::Lines(pt) => pt.y != 0.0,
+                        ScrollDelta::Pixels(pt) => f32::from(pt.y) != 0.0,
+                    };
+                    if vertical {
+                        cx.stop_propagation();
+                    }
+                    if let Some(step) = delta {
+                        this.player.update(cx, |p, cx| {
+                            if p.muted && step < 0.0 {
+                                return;
+                            }
+                            if p.muted && step > 0.0 {
+                                p.toggle_mute();
+                            }
+                            p.set_volume(p.volume + step);
+                            p.show_keyboard_feedback(KeyboardFeedback::Volume(p.volume), cx);
+                        });
+                    }
+                }))
+            })
             .bg(black())
             .child({
                 let cell = self.root_bounds.clone();
@@ -579,6 +641,7 @@ impl Render for PlayerView {
         let player = self.player.read(cx);
         let feedback = match player.keyboard_feedback() {
             Some(KeyboardFeedback::Volume(volume)) => Some(("volume-2", tf!("{0}%", volume.round()))),
+            Some(KeyboardFeedback::Mute(muted)) => Some((if muted { "volume-x" } else { "volume-2" }, translate(if muted { "Muted" } else { "Unmuted" }).to_string())),
             Some(KeyboardFeedback::Seek(seconds)) => {
                 let icon = if seconds < 0.0 { "arrow-left" } else { "arrow-right" };
                 let seconds = (seconds * 10.0).round() / 10.0;
@@ -1222,6 +1285,36 @@ impl PlayerView {
                                 })),
                         ),
                     )
+                    .child({
+                        let pp_mute = self.player.clone();
+                        let (volume, muted) = {
+                            let p = self.player.read(cx);
+                            (p.volume, p.muted)
+                        };
+                        let vol_icon = if muted || volume <= 0.0 { "volume-x" } else if volume < 50.0 { "volume-1" } else { "volume-2" };
+                        let vol_label = if muted { translate("Muted").to_string() } else { format!("{:.0}%", volume) };
+                        div().absolute().bottom_2().left_1().child(
+                            div()
+                                .id("mini-mute")
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_1()
+                                .py(px(2.))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hsla(0., 0., 1., 0.2)))
+                                .child(icon(vol_icon).size_5().text_color(white()))
+                                .child(div().text_xs().text_color(white()).child(vol_label))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    pp_mute.update(cx, |p, cx| {
+                                        p.toggle_mute_with_feedback(cx);
+                                        cx.notify();
+                                    })
+                                }),
+                        )
+                    })
             })
             .child(
                 div()

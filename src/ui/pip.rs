@@ -14,6 +14,57 @@ pub struct PipView {
     focus: FocusHandle,
     ratio: f32,
     _sub: Subscription,
+    _bounds: Subscription,
+    _save_bounds: Option<Task<()>>,
+}
+
+const BOUNDS_KEY: &str = "pip_window";
+const MIN_SHORT: f32 = 144.0;
+
+fn save_bounds(window: &Window, cx: &App) {
+    let b = window.bounds();
+    if f32::from(b.size.width).min(f32::from(b.size.height)) < MIN_SHORT {
+        return;
+    }
+    let display = window.display(cx).and_then(|d| d.uuid().ok()).map(|id| id.to_string());
+    let v = serde_json::json!({
+        "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
+        "w": f32::from(b.size.width), "h": f32::from(b.size.height),
+        "display": display,
+    });
+    crate::store::kv_set(BOUNDS_KEY, &v.to_string());
+}
+
+fn fit_saved_bounds(saved: Bounds<Pixels>, display_bounds: Bounds<Pixels>, ratio: f32, min_size: Size<Pixels>) -> Option<Bounds<Pixels>> {
+    let (sw, sh): (f32, f32) = (saved.size.width.into(), saved.size.height.into());
+    if sw.min(sh) < MIN_SHORT || !display_bounds.contains(&saved.center()) {
+        return None;
+    }
+    if (sw / sh - ratio).abs() <= 0.01 {
+        return Some(saved);
+    }
+    let (dw, dh): (f32, f32) = (display_bounds.size.width.into(), display_bounds.size.height.into());
+    let min_w: f32 = min_size.width.into();
+    let max_w = (dw * 0.85).min(dh * 0.85 * ratio).max(min_w);
+    let w = (sw * sh * ratio).sqrt().clamp(min_w, max_w).round();
+    let h = (w / ratio).round();
+    let center = saved.center();
+    let dx0: f32 = display_bounds.origin.x.into();
+    let dy0: f32 = display_bounds.origin.y.into();
+    let ox = (f32::from(center.x) - w / 2.0).clamp(dx0, (dx0 + dw - w).max(dx0));
+    let oy = (f32::from(center.y) - h / 2.0).clamp(dy0, (dy0 + dh - h).max(dy0));
+    Some(Bounds::new(point(px(ox), px(oy)), size(px(w), px(h))))
+}
+
+fn saved_bounds(cx: &App, ratio: f32, min_size: Size<Pixels>) -> Option<(Bounds<Pixels>, DisplayId)> {
+    let v: serde_json::Value = serde_json::from_str(&crate::store::kv_get(BOUNDS_KEY)?).ok()?;
+    let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| px(x as f32));
+    let b = Bounds::new(point(f("x")?, f("y")?), size(f("w")?, f("h")?));
+    let display = match v.get("display").and_then(|d| d.as_str()) {
+        Some(id) => cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|u| u.to_string() == id))?,
+        None => cx.primary_display()?,
+    };
+    fit_saved_bounds(b, display.bounds(), ratio, min_size).map(|fitted| (fitted, display.id()))
 }
 
 pub fn handle(cx: &App) -> Option<AnyWindowHandle> {
@@ -45,7 +96,6 @@ fn video_ratio(pl: &Player) -> f32 {
 }
 
 fn sizes_for_ratio(ratio: f32) -> (Size<Pixels>, Size<Pixels>) {
-    const MIN_SHORT: f32 = 144.0;
     if ratio >= 1.0 {
         let w = (270.0 * ratio).clamp(320.0, 560.0);
         (size(px(w), px(w / ratio)), gpui_kit::size(px(MIN_SHORT * ratio), px(MIN_SHORT)))
@@ -86,19 +136,26 @@ pub fn open(cx: &mut App) {
         }
     }
     let ratio = video_ratio(active.read(cx));
-    let (size, min_size) = sizes_for_ratio(ratio);
-    let origin = cx
-        .primary_display()
-        .map(|d| {
-            let b = d.bounds();
-            point(
-                b.origin.x + b.size.width - size.width - px(24.),
-                b.origin.y + b.size.height - size.height - px(72.),
-            )
-        })
-        .unwrap_or(point(px(80.), px(80.)));
+    let (default_size, min_size) = sizes_for_ratio(ratio);
+    let (bounds, display_id) = match saved_bounds(cx, ratio, min_size) {
+        Some((b, display)) => (b, Some(display)),
+        None => {
+            let origin = cx
+                .primary_display()
+                .map(|d| {
+                    let b = d.bounds();
+                    point(
+                        b.origin.x + b.size.width - default_size.width - px(24.),
+                        b.origin.y + b.size.height - default_size.height - px(72.),
+                    )
+                })
+                .unwrap_or(point(px(80.), px(80.)));
+            (Bounds::new(origin, default_size), None)
+        }
+    };
     let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size))),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
         titlebar: None,
         kind: WindowKind::PopUp,
         is_resizable: true,
@@ -120,7 +177,13 @@ pub fn open(cx: &mut App) {
         set_window_aspect_ratio(window, ratio);
         cx.new(|cx| {
             let sub = cx.observe(&pl, |_, _, cx| cx.notify());
-            PipView { view, player: pl, focus, ratio, _sub: sub }
+            let _bounds = cx.observe_window_bounds(window, |this: &mut PipView, window, cx| {
+                this._save_bounds = Some(cx.spawn_in(window, async move |_, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+                    let _ = cx.update(|window, cx| save_bounds(window, cx));
+                }));
+            });
+            PipView { view, player: pl, focus, ratio, _sub: sub, _bounds, _save_bounds: None }
         })
     });
     match res {
@@ -148,6 +211,7 @@ pub fn return_to_app(window: &mut Window, cx: &mut App) {
 }
 
 pub fn close(window: &mut Window, cx: &mut App) {
+    save_bounds(window, cx);
     if cx
         .try_global::<super::app::OpenMenuWindow>()
         .and_then(|w| w.0)
@@ -242,7 +306,7 @@ fn placeholder() -> impl IntoElement {
         .items_center()
         .justify_center()
         .gap_3()
-        .child(icon("picture-in-picture").size_8())
+        .child(icon("picture-in-picture").size_8().text_color(white()))
         .child(crate::i18n::t("Playing in picture-in-picture").to_string())
         .child(
             div()
@@ -423,7 +487,8 @@ impl Render for PipView {
 
 #[cfg(test)]
 mod tests {
-    use super::sizes_for_ratio;
+    use super::{fit_saved_bounds, sizes_for_ratio};
+    use gpui_kit::{Bounds, point, px, size};
 
     #[test]
     fn ratio_sizes_preserve_aspect_for_landscape_portrait_and_arbitrary_videos() {
@@ -432,5 +497,24 @@ mod tests {
             assert!((f32::from(sz.width) / f32::from(sz.height) - ratio).abs() < 0.01);
             assert!((f32::from(min_sz.width) / f32::from(min_sz.height) - ratio).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn saved_bounds_preserve_matching_ratio_and_relock_when_ratio_changes() {
+        let display = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
+        let (_, min_land) = sizes_for_ratio(16.0 / 9.0);
+        let saved = Bounds::new(point(px(200.), px(150.)), size(px(480.), px(270.)));
+        assert_eq!(fit_saved_bounds(saved, display, 16.0 / 9.0, min_land), Some(saved));
+
+        let (_, min_port) = sizes_for_ratio(9.0 / 16.0);
+        let relocked = fit_saved_bounds(saved, display, 9.0 / 16.0, min_port).expect("relocked");
+        assert!((f32::from(relocked.size.width) / f32::from(relocked.size.height) - 9.0 / 16.0).abs() < 0.01);
+        assert!(display.contains(&relocked.center()));
+
+        let offscreen = Bounds::new(point(px(2400.), px(100.)), size(px(480.), px(270.)));
+        assert_eq!(fit_saved_bounds(offscreen, display, 16.0 / 9.0, min_land), None);
+
+        let too_small = Bounds::new(point(px(100.), px(100.)), size(px(120.), px(68.)));
+        assert_eq!(fit_saved_bounds(too_small, display, 16.0 / 9.0, min_land), None);
     }
 }

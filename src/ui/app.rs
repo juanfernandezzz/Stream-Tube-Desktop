@@ -3787,8 +3787,9 @@ impl AppView {
                         cx.notify();
                     }))).child(
                         pill("dlg-ok", None, confirm.clone(), cx).bg(rgb(0xcc0000)).text_color(white()).on_click(cx.listener(|this, _, window, cx| {
+                            // run after this view's update finishes so page refreshes don't close the app (#503)
                             if let Some(Dialog::Confirm { on_confirm, .. }) = this.dialog.take() {
-                                on_confirm(window, cx);
+                                window.defer(cx, move |window, cx| on_confirm(window, cx));
                             }
                             cx.notify();
                         })),

@@ -36,6 +36,7 @@ pub enum PlayerEvent {
 #[derive(Clone, Copy)]
 pub enum KeyboardFeedback {
     Volume(f64),
+    Mute(bool),
     Seek(f64),
 }
 
@@ -346,7 +347,15 @@ impl Player {
             mpv.set("vid", if visible && !self.audio_only { "auto" } else { "no" });
         }
         if !visible {
-            self.clear_frames(cx);
+            // A minimized window keeps its last picture so restoring doesn't flash black (#586).
+            if !(self.foreground && self.window_hidden && !self.audio_only) {
+                if let Some(frame) = self.frame.take() {
+                    cx.drop_image(frame, None);
+                }
+            }
+            if let Some(old) = self.old_frame.take() {
+                cx.drop_image(old, None);
+            }
             self.frame_progress = None;
         }
         self.sync_idle(cx);
@@ -1790,6 +1799,11 @@ impl Player {
         if let Some(m) = &self.mpv {
             m.set_flag("mute", self.muted || self.muted_by_sb);
         }
+    }
+
+    pub fn toggle_mute_with_feedback(&mut self, cx: &mut Context<Self>) {
+        self.toggle_mute();
+        self.show_keyboard_feedback(KeyboardFeedback::Mute(self.muted), cx);
     }
 
     /// Press-and-hold: plays at 2x until `end_boost`, without touching the saved speed.

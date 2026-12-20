@@ -45,6 +45,21 @@ pub fn collect_items(v: &Value) -> Page {
 pub(super) fn collect_items_with_video_nodes(v: &Value, mut node: impl FnMut(&VideoItem, &Value)) -> Page {
     let mut page = Page::default();
     walk_items(v, &mut page, &mut node);
+    for item in &mut page.items {
+        match item {
+            Item::Video(v) => {
+                crate::api::json::one_line(&mut v.title);
+                crate::api::json::one_line(&mut v.channel_name);
+            }
+            Item::Channel(c) => crate::api::json::one_line(&mut c.name),
+            Item::Playlist(p) => {
+                crate::api::json::one_line(&mut p.title);
+                if let Some(name) = p.channel_name.as_mut() {
+                    crate::api::json::one_line(name);
+                }
+            }
+        }
+    }
     page
 }
 
@@ -196,7 +211,15 @@ pub(crate) fn parse_tile(t: &Value) -> Option<VideoItem> {
             parts.iter().skip(1).find(|p| Some(*p) != published.as_ref() && p.chars().next().is_some_and(|c| c.is_ascii_digit()))
         })
         .cloned();
-    let channel_name = parts.iter().find(|p| Some(*p) != views.as_ref() && Some(*p) != published.as_ref()).cloned().unwrap_or_default();
+    let is_time = |p: &str| {
+        let low = p.to_lowercase();
+        low.contains("ago") || low.contains("streamed") || crate::api::json::parse_relative_time(p).is_some()
+    };
+    let channel_name = parts
+        .iter()
+        .find(|p| Some(*p) != views.as_ref() && Some(*p) != published.as_ref() && !is_time(p))
+        .cloned()
+        .unwrap_or_default();
     let duration_secs = badge.as_deref().and_then(parse_duration);
     // A show (podcast, series) is a tile too: it opens a playlist, its badge counts
     // episodes instead of giving a length, its title is the show's name and its two lines
@@ -408,6 +431,7 @@ fn parse_lockup(l: &Value) -> Option<Item> {
     }
     let avatar = meta
         .pointer("/image/decoratedAvatarViewModel/avatar/avatarViewModel/image")
+        .or_else(|| meta.pointer("/image/avatarStackViewModel/avatars/0/avatarViewModel/image"))
         .and_then(small_thumb);
     if channel_id.is_none() {
         // TV lockups keep the channel link in the long-press menu
@@ -829,6 +853,7 @@ pub fn channel(channel_id: &str, tab_params: Option<&str>) -> Result<ChannelPage
     let mut info = ChannelItem { id: channel_id.to_string(), ..Default::default() };
     if let Some(md) = r.pointer("/metadata/channelMetadataRenderer") {
         info.name = s(md, "/title").unwrap_or_default();
+        crate::api::json::one_line(&mut info.name);
         info.description = s(md, "/description");
         info.avatar = md.get("avatar").and_then(best_thumb);
         if let Some(ext) = s(md, "/externalId") {
@@ -961,14 +986,28 @@ pub fn channel_avatar(channel_id: &str) -> Result<Option<String>> {
         }))
 }
 
-/// Finds a channel by its exact display name: (channel id, avatar).
-pub fn channel_by_name(name: &str) -> Result<Option<(String, Option<String>)>> {
-    let page = search(name, &SearchFilter { kind: 2, ..Default::default() })?;
-    let want = name.trim().to_lowercase();
-    Ok(page.items.into_iter().find_map(|i| match i {
-        Item::Channel(c) if c.name.trim().to_lowercase() == want => Some((c.id, c.avatar)),
-        _ => None,
-    }))
+fn extract_owner_avatar(next: &Value) -> (Option<String>, Option<String>) {
+    let Some(owner) = find(next, "videoOwnerRenderer") else {
+        return (None, None);
+    };
+    let channel_id = owner
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .or_else(|| owner.pointer("/title/runs/0/navigationEndpoint/browseEndpoint/browseId"))
+        .and_then(Value::as_str)
+        .filter(|id| id.starts_with("UC"))
+        .map(str::to_string);
+    let avatar = owner
+        .get("thumbnail")
+        .or_else(|| owner.pointer("/avatarStack/avatarStackViewModel/avatars/0/avatarViewModel/image"))
+        .and_then(small_thumb);
+    (channel_id, avatar)
+}
+
+/// Resolves a video's owner (channel id, avatar) via `next`, covering
+/// collaborative videos (`avatarStackViewModel`) and rare channels missed by search.
+pub fn video_owner_avatar(video_id: &str) -> Result<(Option<String>, Option<String>)> {
+    let next = call("next", json!({ "videoId": video_id }))?;
+    Ok(extract_owner_avatar(&next))
 }
 
 /// Searches within a channel.
@@ -1344,6 +1383,8 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
             w.title = title;
         }
     }
+    crate::api::json::one_line(&mut w.title);
+    crate::api::json::one_line(&mut w.channel.name);
     Ok(w)
 }
 
@@ -2135,6 +2176,69 @@ mod channel_tab_tests {
         assert_eq!(show.channel_name.as_deref(), Some("Creator"));
         assert_eq!(show.video_count_text.as_deref(), Some("7 episodes"));
         assert_eq!(show.thumbnail.as_deref(), Some("https://i.ytimg.com/vi/example/hqdefault.jpg"));
+    }
+
+    #[test]
+    fn extracts_owner_avatar_for_normal_and_collaborative_videos() {
+        let normal = serde_json::json!({
+            "contents": {
+                "videoOwnerRenderer": {
+                    "navigationEndpoint": { "browseEndpoint": { "browseId": "UC1234567890123456789012" } },
+                    "thumbnail": { "thumbnails": [{ "url": "//yt3.ggpht.com/normal=s88-c-k" }] }
+                }
+            }
+        });
+        assert_eq!(
+            super::extract_owner_avatar(&normal),
+            (Some("UC1234567890123456789012".into()), Some("https://yt3.ggpht.com/normal=s88-c-k".into()))
+        );
+
+        let collab = serde_json::json!({
+            "contents": {
+                "videoOwnerRenderer": {
+                    "navigationEndpoint": { "showDialogCommand": {} },
+                    "avatarStack": {
+                        "avatarStackViewModel": {
+                            "avatars": [{
+                                "avatarViewModel": {
+                                    "image": { "sources": [{ "url": "https://yt3.ggpht.com/collab=s88-c-k" }] }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            super::extract_owner_avatar(&collab),
+            (None, Some("https://yt3.ggpht.com/collab=s88-c-k".into()))
+        );
+
+        assert_eq!(super::extract_owner_avatar(&serde_json::json!({})), (None, None));
+    }
+
+    #[test]
+    fn tile_parser_does_not_treat_duplicate_time_text_as_channel_name() {
+        let tile = serde_json::json!({
+            "contentId": "abc12345678",
+            "contentType": "TILE_CONTENT_TYPE_VIDEO",
+            "metadata": {
+                "tileMetadataRenderer": {
+                    "title": { "simpleText": "Sample video" },
+                    "lines": [{
+                        "lineRenderer": {
+                            "items": [
+                                { "lineItemRenderer": { "text": { "simpleText": "Streamed 11y ago" } } },
+                                { "lineItemRenderer": { "text": { "simpleText": "11y ago" } } },
+                                { "lineItemRenderer": { "text": { "simpleText": "Real Channel" } } }
+                            ]
+                        }
+                    }]
+                }
+            }
+        });
+        let video = super::parse_tile(&tile).expect("parsed tile");
+        assert_eq!(video.channel_name, "Real Channel");
     }
 
     #[test]

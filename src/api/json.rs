@@ -94,6 +94,17 @@ pub const AD_RENDERERS: &[&str] = &[
 const AD_MARKERS: &[&str] = &["adSlotLoggingData", "adLayoutLoggingData", "adClientParams", "adVideoId", "promotedVideoRenderer"];
 
 /// Whether a renderer is an ad: it carries an ad-only field or an "Ad"/"Sponsored" badge.
+/// Keeps a name or title on one line. YouTube sometimes sends line breaks in
+/// them (often trailing ones, e.g. a channel named "Wallen Vibes \n\n"), which
+/// showed as blank lines under the name.
+pub fn one_line(text: &mut String) {
+    const BREAKS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+    if !text.contains(BREAKS) && text.trim().len() == text.len() {
+        return;
+    }
+    *text = text.split(BREAKS).map(str::trim).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+}
+
 pub fn is_ad(v: &Value) -> bool {
     match v {
         Value::Object(m) => m.iter().any(|(k, c)| {
@@ -124,6 +135,22 @@ pub fn best_thumb(v: &Value) -> Option<String> {
         .min_by_key(|t| w(t) * h(t).max(1))
         .or_else(|| arr.iter().max_by_key(w))?;
     best.get("url").and_then(Value::as_str).map(fix_url).map(|u| limit_avatar(&u))
+}
+
+#[cfg(test)]
+mod one_line_tests {
+    #[test]
+    fn names_lose_line_breaks() {
+        let mut name = String::from("Wallen Vibes \n\n");
+        super::one_line(&mut name);
+        assert_eq!(name, "Wallen Vibes");
+        let mut title = String::from("Part one\r\nPart two");
+        super::one_line(&mut title);
+        assert_eq!(title, "Part one Part two");
+        let mut plain = String::from("Already fine");
+        super::one_line(&mut plain);
+        assert_eq!(plain, "Already fine");
+    }
 }
 
 #[cfg(test)]
